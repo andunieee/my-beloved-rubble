@@ -124,6 +124,7 @@ folder/
 - **blob_remotes** — which blobs are known to live on which remotes.
 - **metadata_remotes** — remotes chosen to hold metadata backups.
 - **settings** — folder settings, such as the minimum number of copies, and the master password's check.
+- **tags, dates, fields** — what the user says about each blob: free-text tags, the date its content is from (a unix time give or take some seconds), and structured `name = value` fields (`mbr tag`, `mbr date`, `mbr field`).
 
 For each file the UIs show: size, hash, whether the content is present locally (the filesystem is the source of truth for that), which remotes store it, other names — current or past — pointing at the same blob, and previous versions of the name with where those old blobs still live.
 

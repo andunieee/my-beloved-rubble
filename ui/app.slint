@@ -1,4 +1,4 @@
-import { CheckBox, LineEdit, ListView, Palette, ComboBox, ScrollView, SpinBox } from "std-widgets.slint";
+import { CheckBox, LineEdit, ListView, Palette, ComboBox, ScrollView, SpinBox, DatePickerPopup, Date } from "std-widgets.slint";
 // Password fields draw their text as "●", which Android's fonts lack, so
 // it comes from this tiny bundled font (other glyphs fall back as usual).
 import "password-dots.ttf";
@@ -22,6 +22,12 @@ export struct FileRow {
     // A preview, for images.
     thumb: image,
     has-thumb: bool,
+}
+
+// A structured field of the selected blobs: its value, or "(varies)".
+export struct MetaField {
+    name: string,
+    value: string,
 }
 
 export struct RemoteRow {
@@ -191,6 +197,7 @@ component DetailLine inherits HorizontalLayout {
         font-size: 12px;
         color: Palette.foreground.transparentize(40%);
         width: 60px;
+        overflow: elide;
     }
     Text {
         text: root.value;
@@ -198,6 +205,17 @@ component DetailLine inherits HorizontalLayout {
         wrap: word-wrap;
         width: Side.text-width - 66px;
     }
+}
+
+// The tags, date and fields of the selected blobs, as detail lines.
+component MetaLines inherits VerticalLayout {
+    in property <string> tags;
+    in property <string> date;
+    in property <[MetaField]> fields;
+    spacing: 6px;
+    if root.tags != "": DetailLine { label: "tags"; value: root.tags; }
+    if root.date != "": DetailLine { label: "date"; value: root.date; }
+    for field in root.fields: DetailLine { label: field.name; value: field.value; }
 }
 
 // The std-widgets Button can't change the mouse cursor (its own touch
@@ -209,11 +227,13 @@ component Button {
     // fonts lack most symbols.
     in property <string> icon;
     in property <bool> primary;
+    // Irreversible: red.
+    in property <bool> danger;
     in property <bool> enabled: true;
     callback clicked();
 
     private property <brush> text-color: !root.enabled ? Palette.foreground.transparentize(55%)
-        : root.primary ? Palette.accent-foreground : Palette.control-foreground;
+        : root.primary || root.danger ? #ffffff : Palette.control-foreground;
 
     min-width: root.icon != "" ? 32px : max(32px, label.preferred-width + 24px);
     min-height: max(32px, label.preferred-height + 10px);
@@ -230,8 +250,13 @@ component Button {
     background := Rectangle {
         border-radius: 4px;
         border-width: 1px;
-        border-color: root.primary ? transparent : Palette.border;
-        background: root.primary
+        border-color: root.primary || root.danger ? transparent : Palette.border;
+        background: root.danger
+            ? (!root.enabled ? #c42b1c.transparentize(60%)
+                : touch.pressed ? #c42b1c.darker(0.15)
+                : touch.has-hover ? #c42b1c.brighter(0.1)
+                : #c42b1c)
+            : root.primary
             ? (!root.enabled ? Palette.accent-background.transparentize(60%)
                 : touch.pressed ? Palette.accent-background.darker(0.15)
                 : touch.has-hover ? Palette.accent-background.brighter(0.1)
@@ -285,6 +310,115 @@ component Button {
         border-radius: 4px;
         border-width: 2px;
         border-color: Palette.accent-background;
+    }
+}
+
+// A row of a list to pick from: a tag or a field name in use.
+component PickRow inherits Rectangle {
+    in property <string> text;
+    callback clicked();
+    height: 28px;
+    border-radius: 4px;
+    background: touch.has-hover ? Palette.control-background.darker(0.05) : transparent;
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-action-default => { root.clicked(); }
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 8px;
+        Text {
+            text: root.text;
+            font-size: 12px;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+// A value of the selected blobs, with a button removing it.
+component RemovableLine inherits HorizontalLayout {
+    in property <string> text;
+    callback clicked();
+    callback remove();
+    spacing: 6px;
+    Rectangle {
+        horizontal-stretch: 1;
+        Text {
+            x: 0;
+            width: parent.width;
+            text: root.text;
+            font-size: 12px;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        TouchArea {
+            mouse-cursor: pointer;
+            clicked => { root.clicked(); }
+        }
+    }
+    Button {
+        icon: "M6 6 L18 18 M18 6 L6 18";
+        text: "Remove " + root.text;
+        clicked => { root.remove(); }
+    }
+}
+
+// A calendar to pick a day from, opened with `open()`. (Popups can't
+// sit under an `if` themselves.)
+component DatePicker {
+    callback picked(text: string);
+    public function open() {
+        popup.show();
+    }
+    height: 0px;
+    popup := DatePickerPopup {
+        accepted(date) => {
+            root.picked(date.year + "-" + (date.month < 10 ? "0" : "") + date.month
+                + "-" + (date.day < 10 ? "0" : "") + date.day);
+            self.close();
+        }
+        canceled => { self.close(); }
+    }
+}
+
+// Asks before something irreversible: `action` does it, Cancel doesn't.
+// With no `action`, it only says why it can't be done.
+component ConfirmBox inherits Rectangle {
+    in property <string> text;
+    in property <string> action;
+    callback confirmed();
+    callback cancelled();
+    border-width: 1px;
+    border-color: #c42b1c;
+    border-radius: 6px;
+    background: #c42b1c.transparentize(88%);
+    height: box.preferred-height;
+    box := VerticalLayout {
+        padding: 10px;
+        spacing: 8px;
+        Text {
+            text: root.text;
+            font-size: 12px;
+            wrap: word-wrap;
+            width: Side.text-width - 20px;
+        }
+        HorizontalLayout {
+            alignment: start;
+            spacing: 6px;
+            if root.action != "": Button {
+                text: root.action;
+                danger: true;
+                clicked => { root.confirmed(); }
+            }
+            Button {
+                text: root.action != "" ? "Cancel" : "OK";
+                clicked => { root.cancelled(); }
+            }
+        }
     }
 }
 
@@ -740,6 +874,27 @@ export component AppWindow inherits Window {
     // Distinct selected blobs present / missing locally.
     in-out property <int> selection-local: 0;
     in-out property <int> selection-missing: 0;
+    // Tags, date and fields of the selected blobs (fields hold "(varies)"
+    // when they differ), and those in use on other blobs, to pick from.
+    in-out property <[string]> sel-tags: [];
+    in-out property <string> sel-tags-text: "";
+    in-out property <string> sel-date: "";
+    in-out property <[MetaField]> sel-fields: [];
+    in-out property <[string]> known-tags: [];
+    in-out property <[string]> known-fields: [];
+    // The metadata editor open: 0 none, 1 tags, 2 date, 3 fields.
+    in-out property <int> meta-editor: 0;
+    in-out property <string> new-tag: "";
+    in-out property <string> date-entry: "";
+    in-out property <string> field-name: "";
+    in-out property <string> field-value: "";
+    // Confirmations, asked by the Rust side (which withdraws them when the
+    // selection changes).
+    in-out property <bool> confirm-remote-delete: false;
+    in-out property <string> confirm-remote-text: "";
+    in-out property <bool> confirm-erase: false;
+    in-out property <string> confirm-erase-text: "";
+    in-out property <bool> confirm-erase-allowed: false;
 
     // Name for the guided remote setup.
     in-out property <string> new-remote-name: "";
@@ -803,6 +958,17 @@ export component AppWindow inherits Window {
     callback upload-selected(remote: string);
     callback check-selected(remote: string);
     callback download-selected(remote: string);
+    callback ask-delete-from(remote: string);
+    callback delete-selected-from(remote: string);
+    // metadata of the selected blobs
+    callback add-tag(tag: string);
+    callback remove-tag(tag: string);
+    callback set-date(text: string);
+    callback clear-date();
+    callback set-field(name: string, value: string);
+    callback remove-field(name: string);
+    callback ask-erase();
+    callback erase-selected();
     // remote management
     callback scan-remote(name: string);
     callback scan-all-remotes();
@@ -1826,6 +1992,11 @@ export component AppWindow inherits Window {
                                     clicked => { root.share-file(root.detail-index); }
                                 }
                             }
+                            if root.sel-tags-text != "" || root.sel-date != "" || root.sel-fields.length > 0: MetaLines {
+                                tags: root.sel-tags-text;
+                                date: root.sel-date;
+                                fields: root.sel-fields;
+                            }
                             DetailLine { label: "hash"; value: root.files[root.detail-index].hash; }
                             DetailLine { label: "size"; value: root.files[root.detail-index].size; }
                             DetailLine { label: "added"; value: root.files[root.detail-index].added; }
@@ -1878,16 +2049,21 @@ width: Side.text-width;
 width: Side.text-width;
                                 color: Palette.foreground.transparentize(25%);
                             }
+                            if root.sel-tags-text != "" || root.sel-date != "" || root.sel-fields.length > 0: MetaLines {
+                                tags: root.sel-tags-text;
+                                date: root.sel-date;
+                                fields: root.sel-fields;
+                            }
                         }
 
-                        // ── actions on the selection ──
+                        // ── the selection on a remote ──
                         if root.active-tab == 0 && root.selected-count > 0: VerticalLayout {
                             spacing: 8px;
                             alignment: start;
                             Rectangle { height: 1px; background: Palette.border; }
                             SectionTitle {
-                                text: root.selected-count == 1 ? "THIS BLOB" : "THE SELECTED BLOBS";
-                                help: "files/#working-with-selected-files";
+                                text: "ON A REMOTE";
+                                help: "files/#on-a-remote";
                             }
 
                             if root.remote-names.length == 0: Hint {
@@ -1916,11 +2092,6 @@ width: Side.text-width;
                                     clicked => { root.upload-selected(root.action-remote); }
                                 }
                                 Button {
-                                    text: "Check remote";
-                                    enabled: root.remote-names.length > 0;
-                                    clicked => { root.check-selected(root.action-remote); }
-                                }
-                                Button {
                                     text: root.selection-missing > 0
                                         ? "Download (" + root.selection-missing + ")" : "Download";
                                     enabled: root.selection-missing > 0;
@@ -1933,6 +2104,180 @@ width: Side.text-width;
                             HorizontalLayout {
                                 spacing: 6px;
                                 Button {
+                                    text: "Check";
+                                    enabled: root.remote-names.length > 0;
+                                    clicked => { root.check-selected(root.action-remote); }
+                                }
+                                Button {
+                                    text: "Verify on remote";
+                                    enabled: root.remote-names.length > 0;
+                                    clicked => { root.verify-selected-on(root.action-remote); }
+                                }
+                            }
+                            HorizontalLayout {
+                                alignment: start;
+                                Button {
+                                    text: "Delete from remote";
+                                    danger: true;
+                                    enabled: root.remote-names.length > 0;
+                                    clicked => { root.ask-delete-from(root.action-remote); }
+                                }
+                            }
+                            if root.confirm-remote-delete: ConfirmBox {
+                                text: root.confirm-remote-text;
+                                action: "Delete";
+                                confirmed => { root.delete-selected-from(root.action-remote); }
+                                cancelled => { root.confirm-remote-delete = false; }
+                            }
+                        }
+
+                        // ── the selection in this folder ──
+                        if root.active-tab == 0 && root.selected-count > 0: VerticalLayout {
+                            spacing: 8px;
+                            alignment: start;
+                            Rectangle { height: 1px; background: Palette.border; }
+                            SectionTitle {
+                                text: "IN THIS FOLDER";
+                                help: "files/#in-this-folder";
+                            }
+                            HorizontalLayout {
+                                spacing: 6px;
+                                Button {
+                                    text: "Tags";
+                                    primary: root.meta-editor == 1;
+                                    clicked => { root.meta-editor = root.meta-editor == 1 ? 0 : 1; }
+                                }
+                                Button {
+                                    text: "Date";
+                                    primary: root.meta-editor == 2;
+                                    clicked => {
+                                        root.date-entry = root.sel-date == "(varies)" ? "" : root.sel-date;
+                                        root.meta-editor = root.meta-editor == 2 ? 0 : 2;
+                                    }
+                                }
+                                Button {
+                                    text: "Fields";
+                                    primary: root.meta-editor == 3;
+                                    clicked => { root.meta-editor = root.meta-editor == 3 ? 0 : 3; }
+                                }
+                            }
+
+                            // tags: remove one, pick one in use, or type a new one
+                            if root.meta-editor == 1: VerticalLayout {
+                                spacing: 6px;
+                                for tag in root.sel-tags: RemovableLine {
+                                    text: tag;
+                                    remove => { root.remove-tag(tag); }
+                                }
+                                if root.known-tags.length > 0: Hint { text: "Tags in use, to add:"; }
+                                if root.known-tags.length > 0: ListView {
+                                    height: min(root.known-tags.length * 28px, 140px);
+                                    for tag in root.known-tags: PickRow {
+                                        text: tag;
+                                        clicked => { root.add-tag(tag); }
+                                    }
+                                }
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    InputLine {
+                                        placeholder-text: "new tag";
+                                        text <=> root.new-tag;
+                                        horizontal-stretch: 1;
+                                        accepted => { root.add-tag(self.text); }
+                                    }
+                                    Button {
+                                        text: "Add";
+                                        enabled: root.new-tag != "";
+                                        clicked => { root.add-tag(root.new-tag); }
+                                    }
+                                }
+                            }
+
+                            // the date the content is from
+                            if root.meta-editor == 2: VerticalLayout {
+                                spacing: 6px;
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    InputLine {
+                                        placeholder-text: "2019-05-03 14:30, 2019-05 or 2019";
+                                        text <=> root.date-entry;
+                                        horizontal-stretch: 1;
+                                        accepted => { root.set-date(self.text); }
+                                    }
+                                    Button {
+                                        text: "Calendar";
+                                        clicked => { date-picker.open(); }
+                                    }
+                                }
+                                Hint { text: "When the content is from, in UTC (not when it was added). A month or a year alone means all of it."; }
+                                HorizontalLayout {
+                                    alignment: start;
+                                    spacing: 6px;
+                                    Button {
+                                        text: "Set date";
+                                        primary: true;
+                                        enabled: root.date-entry != "";
+                                        clicked => { root.set-date(root.date-entry); }
+                                    }
+                                    if root.sel-date != "": Button {
+                                        text: "Clear date";
+                                        clicked => {
+                                            root.clear-date();
+                                            root.date-entry = "";
+                                        }
+                                    }
+                                }
+                                date-picker := DatePicker {
+                                    picked(text) => { root.date-entry = text; }
+                                }
+                            }
+
+                            // structured fields: pick a name in use or type a new one, then its value
+                            if root.meta-editor == 3: VerticalLayout {
+                                spacing: 6px;
+                                for field in root.sel-fields: RemovableLine {
+                                    text: field.name + ": " + field.value;
+                                    clicked => {
+                                        root.field-name = field.name;
+                                        root.field-value = field.value == "(varies)" ? "" : field.value;
+                                    }
+                                    remove => { root.remove-field(field.name); }
+                                }
+                                if root.known-fields.length > 0: Hint { text: "Fields in use, to fill in:"; }
+                                if root.known-fields.length > 0: ListView {
+                                    height: min(root.known-fields.length * 28px, 140px);
+                                    for name in root.known-fields: PickRow {
+                                        text: name;
+                                        clicked => {
+                                            root.field-name = name;
+                                            root.field-value = "";
+                                        }
+                                    }
+                                }
+                                InputLine {
+                                    placeholder-text: "field name";
+                                    text <=> root.field-name;
+                                }
+                                if root.field-name != "": HorizontalLayout {
+                                    spacing: 6px;
+                                    InputLine {
+                                        placeholder-text: "value";
+                                        text <=> root.field-value;
+                                        horizontal-stretch: 1;
+                                        accepted => { root.set-field(root.field-name, self.text); }
+                                    }
+                                    Button {
+                                        text: "Set";
+                                        primary: true;
+                                        enabled: root.field-value != "";
+                                        clicked => { root.set-field(root.field-name, root.field-value); }
+                                    }
+                                }
+                            }
+
+                            HorizontalLayout {
+                                spacing: 6px;
+                                Button {
                                     text: "Free up space";
                                     enabled: root.selection-local > 0;
                                     clicked => { root.drop-selected(); }
@@ -1942,11 +2287,20 @@ width: Side.text-width;
                                     enabled: root.selection-local > 0;
                                     clicked => { root.verify-selected(); }
                                 }
+                            }
+                            HorizontalLayout {
+                                alignment: start;
                                 Button {
-                                    text: "Verify on remote";
-                                    enabled: root.remote-names.length > 0;
-                                    clicked => { root.verify-selected-on(root.action-remote); }
+                                    text: "Erase and forget";
+                                    danger: true;
+                                    clicked => { root.ask-erase(); }
                                 }
+                            }
+                            if root.confirm-erase: ConfirmBox {
+                                text: root.confirm-erase-text;
+                                action: root.confirm-erase-allowed ? "Erase" : "";
+                                confirmed => { root.erase-selected(); }
+                                cancelled => { root.confirm-erase = false; }
                             }
                         }
 

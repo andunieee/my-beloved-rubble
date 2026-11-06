@@ -37,6 +37,22 @@ mbr fsck [--remote R] [path|hash...]
                                   check files for damage
 mbr drop (--all | path|hash...)   free up space: remove local copies that
                                   enough remotes hold
+mbr drop --from <remote> [--yes] <path|hash>...
+                                  delete the copies on a remote
+mbr erase [--yes] <path|hash>...  erase files and forget them (once no
+                                  remote holds them)
+mbr tag add|rm <tag> <path|hash>...
+                                  tag or untag files
+mbr tag ls [path|hash]            tags in use (with counts), or a file's
+mbr date set <date> [--uncertainty SECONDS] <path|hash>...
+                                  the date the content is from (UTC):
+                                  2019, 2019-05, 2019-05-03 14:30, @unix…
+mbr date clear <path|hash>...     clear it
+mbr field set <NAME=VALUE> <path|hash>...
+                                  set a structured field
+mbr field rm <name> <path|hash>...
+                                  clear a field
+mbr field ls [path|hash]          field names in use, or a file's fields
 mbr gc [--purge [--older-than DAYS] [--yes]]
                                   free up (or delete everywhere) old versions
                                   and deleted files
@@ -55,3 +71,7 @@ mbr metadata backup               encrypt and upload the metadata
 ```
 
 `mbr gc --purge` deletes old versions and deleted files everywhere, remotes included, after asking you to confirm.
+`mbr drop --from` and `mbr erase` ask too (type `delete` or `erase`), unless given `--yes`.
+
+Tags, dates and fields belong to a file's content: every name of the same blob shares them, and a new version of a
+file starts without any. See [Tags, dates and fields](../files/#tags-dates-and-fields).

@@ -161,6 +161,23 @@ pub fn run(out: &Path) -> Result<(), slint::PlatformError> {
     select(&app, &["notes/recipes.md"]);
     s.shoot("blob-detail");
 
+    // Adding a tag, with those in use to pick from: tall enough to show
+    // the whole sidebar.
+    s.resize((WINDOW.0, 1400));
+    select(&app, &["photos/2024-06 Lisbon/beach.jpg"]);
+    app.window.set_meta_editor(1);
+    app.window.set_new_tag("sunset".into());
+    s.shoot("blob-tags");
+    app.window.set_meta_editor(3);
+    app.window.set_new_tag("".into());
+    app.window.set_field_name("people".into());
+    app.window.set_field_value("Ana, Rui".into());
+    s.shoot("blob-fields");
+    app.window.set_meta_editor(0);
+    app.window.set_field_name("".into());
+    app.window.set_field_value("".into());
+    s.resize(WINDOW);
+
     select(&app, &["notes/todo.md"]);
     s.shoot("blob-versions");
 
@@ -318,6 +335,7 @@ fn new_app() -> App {
         pending_folder: RefCell::new(None),
         scan_again: Cell::new(false),
         status_timer: slint::Timer::default(),
+        shown_blobs: RefCell::default(),
     };
 
     let titles: Vec<SharedString> = backends::offered()
@@ -465,6 +483,41 @@ fn demo(dir: &Path) -> (Repo, AppState) {
             repo.db.set_blob_on_remote(&s.hash, remote).unwrap();
         }
     }
+    // Tags, dates and fields on the Lisbon photos.
+    for (path, tags, date, place) in [
+        (
+            "photos/2024-06 Lisbon/beach.jpg",
+            &["holiday", "family"][..],
+            "2024-06-14 18:42",
+            "Praia da Rainha",
+        ),
+        (
+            "photos/2024-06 Lisbon/pasteis.jpg",
+            &["holiday", "food"][..],
+            "2024-06-15",
+            "Belém",
+        ),
+        (
+            "photos/2024-06 Lisbon/tram-28.jpg",
+            &["holiday"][..],
+            "2024-06",
+            "Alfama",
+        ),
+    ] {
+        let hash = repo.resolve_spec(path).unwrap();
+        for tag in tags {
+            repo.db.add_tag(&hash, tag).unwrap();
+        }
+        let date = mbr::meta::parse_date(date).unwrap();
+        repo.db.set_date(&hash, Some(date)).unwrap();
+        repo.db.set_field(&hash, "place", Some(place)).unwrap();
+        repo.db
+            .set_field(&hash, "camera", Some("Fujifilm X100V"))
+            .unwrap();
+    }
+    let recipes = repo.resolve_spec("notes/recipes.md").unwrap();
+    repo.db.add_tag(&recipes, "food").unwrap();
+
     let midsummer = repo.resolve_spec("videos/midsummer.mp4").unwrap();
     std::fs::remove_file(repo.blob_path(&midsummer)).unwrap();
 

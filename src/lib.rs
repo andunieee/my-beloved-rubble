@@ -25,6 +25,7 @@
 
 pub mod backends;
 pub mod db;
+pub mod meta;
 pub mod metadata;
 pub mod peers;
 pub mod rclone;

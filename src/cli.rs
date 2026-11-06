@@ -89,11 +89,43 @@ enum Command {
     /// free local space: remove local copies that enough remotes hold
     Drop {
         /// every local blob that is safely stored elsewhere
-        #[arg(long, conflicts_with = "specs")]
+        #[arg(long, conflicts_with_all = ["specs", "from"])]
         all: bool,
+        /// delete the copies on this remote instead, whatever is left
+        /// elsewhere (irreversible)
+        #[arg(long, value_name = "REMOTE")]
+        from: Option<String>,
+        /// don't ask before deleting from a remote
+        #[arg(long, requires = "from")]
+        yes: bool,
         /// paths or hashes to drop
         #[arg(required_unless_present = "all")]
         specs: Vec<String>,
+    },
+    /// erase files from the folder and forget them, past names included
+    /// (irreversible); refused while a remote holds them (`mbr drop --from`)
+    Erase {
+        /// paths or hashes to erase
+        #[arg(required = true)]
+        specs: Vec<String>,
+        /// don't ask first
+        #[arg(long)]
+        yes: bool,
+    },
+    /// tags of files (of their content: every name of a blob shares them)
+    Tag {
+        #[command(subcommand)]
+        command: TagCommand,
+    },
+    /// the date files' content is from (not when they were added)
+    Date {
+        #[command(subcommand)]
+        command: DateCommand,
+    },
+    /// structured fields of files: NAME=VALUE
+    Field {
+        #[command(subcommand)]
+        command: FieldCommand,
     },
     /// drop local copies of old versions and deleted files
     Gc {
@@ -128,6 +160,69 @@ enum Command {
         #[arg(long)]
         watch: bool,
     },
+}
+
+#[derive(Subcommand)]
+enum TagCommand {
+    /// tag files
+    Add {
+        tag: String,
+        /// paths or hashes to tag
+        #[arg(required = true)]
+        specs: Vec<String>,
+    },
+    /// untag files
+    Rm {
+        tag: String,
+        /// paths or hashes to untag
+        #[arg(required = true)]
+        specs: Vec<String>,
+    },
+    /// list the tags in use, or those of one file
+    Ls { spec: Option<String> },
+}
+
+#[derive(Subcommand)]
+enum DateCommand {
+    /// set the date (UTC): 2019, 2019-05, 2019-05-03, 2019-05-03 14:30,
+    /// 2019-05-03 14:30:15 or @<unix seconds>
+    Set {
+        date: String,
+        /// paths or hashes to date
+        #[arg(required = true)]
+        specs: Vec<String>,
+        /// give or take this many seconds (default: half the span written,
+        /// so 2019 is mid-2019 give or take half a year; or write it after
+        /// the date: "2019-05-03 14:30 ±2h")
+        #[arg(long, value_name = "SECONDS")]
+        uncertainty: Option<u64>,
+    },
+    /// clear the date
+    Clear {
+        #[arg(required = true)]
+        specs: Vec<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum FieldCommand {
+    /// set a field
+    Set {
+        /// NAME=VALUE
+        #[arg(value_name = "NAME=VALUE")]
+        field: String,
+        /// paths or hashes to set it on
+        #[arg(required = true)]
+        specs: Vec<String>,
+    },
+    /// clear a field
+    Rm {
+        name: String,
+        #[arg(required = true)]
+        specs: Vec<String>,
+    },
+    /// list the field names in use, or the fields of one file
+    Ls { spec: Option<String> },
 }
 
 #[derive(Subcommand)]
@@ -263,7 +358,37 @@ fn run(cli: Cli) -> Result<(), String> {
         }
         Command::Check { remote, specs } => check(&mut open()?, &remote, &specs),
         Command::Fsck { remote, specs } => fsck(&mut open()?, remote.as_deref(), &specs),
-        Command::Drop { all, specs } => drop_blobs(&mut open()?, all, &specs),
+        Command::Drop {
+            from: Some(remote),
+            yes,
+            specs,
+            ..
+        } => drop_from(&mut open()?, &remote, &specs, yes),
+        Command::Drop { all, specs, .. } => drop_blobs(&mut open()?, all, &specs),
+        Command::Erase { specs, yes } => erase(&mut open()?, &specs, yes),
+        Command::Tag { command } => match command {
+            TagCommand::Add { tag, specs } => tag_files(&mut open()?, &tag, &specs, true),
+            TagCommand::Rm { tag, specs } => tag_files(&mut open()?, &tag, &specs, false),
+            TagCommand::Ls { spec } => tag_ls(&mut open()?, spec.as_deref()),
+        },
+        Command::Date { command } => match command {
+            DateCommand::Set {
+                date,
+                specs,
+                uncertainty,
+            } => date_set(&mut open()?, Some(&date), uncertainty, &specs),
+            DateCommand::Clear { specs } => date_set(&mut open()?, None, None, &specs),
+        },
+        Command::Field { command } => match command {
+            FieldCommand::Set { field, specs } => {
+                let (name, value) = field
+                    .split_once('=')
+                    .ok_or_else(|| format!("'{field}' is not NAME=VALUE"))?;
+                field_set(&mut open()?, name, Some(value), &specs)
+            }
+            FieldCommand::Rm { name, specs } => field_set(&mut open()?, &name, None, &specs),
+            FieldCommand::Ls { spec } => field_ls(&mut open()?, spec.as_deref()),
+        },
         Command::Gc {
             purge,
             older_than,
@@ -369,6 +494,10 @@ fn ls(repo: &mut Repo) -> Result<(), String> {
         if !s.previous_versions.is_empty() {
             notes.push(format!("{} old version(s)", s.previous_versions.len()));
         }
+        if !s.meta.tags.is_empty() {
+            let tags: Vec<String> = s.meta.tags.iter().map(|t| format!("#{t}")).collect();
+            notes.push(tags.join(" "));
+        }
         println!(
             "{:<40} {:>10}  {:<7} {:<12} {}  {}",
             s.path,
@@ -421,6 +550,16 @@ fn info(repo: &mut Repo, spec: &str) -> Result<(), String> {
     }
     if !s.past_names.is_empty() {
         println!("same blob was previously:  {}", s.past_names.join(", "));
+    }
+    if !s.meta.tags.is_empty() {
+        let tags: Vec<&str> = s.meta.tags.iter().map(String::as_str).collect();
+        println!("tags:     {}", tags.join(", "));
+    }
+    if let Some(date) = &s.meta.date {
+        println!("date:     {}", mbr::meta::format_date(date));
+    }
+    for (name, value) in &s.meta.fields {
+        println!("{name}: {value}");
     }
     for v in &s.previous_versions {
         println!(
@@ -998,6 +1137,189 @@ fn drop_blobs(repo: &mut Repo, all: bool, specs: &[String]) -> Result<(), String
     Ok(())
 }
 
+/// Delete the copies of `specs` on remote `remote_name`.
+fn drop_from(
+    repo: &mut Repo,
+    remote_name: &str,
+    specs: &[String],
+    yes: bool,
+) -> Result<(), String> {
+    let remote = lookup_remote(repo, remote_name)?;
+    let hashes = resolve_all(repo, specs)?;
+    let mut last = 0;
+    for hash in &hashes {
+        let elsewhere = usize::from(repo.blob_present(hash))
+            + repo
+                .db
+                .remotes_for_blob(hash)?
+                .iter()
+                .filter(|r| *r != remote_name)
+                .count();
+        if elsewhere == 0 {
+            last += 1;
+        }
+    }
+    println!(
+        "about to delete {} blob(s) from '{remote_name}'",
+        hashes.len()
+    );
+    if last > 0 {
+        println!("{last} of them are stored NOWHERE ELSE: they will be lost");
+    }
+    if !yes && prompt("type 'delete' to confirm", "")? != "delete" {
+        return Err("not confirmed; nothing deleted".to_owned());
+    }
+    for hash in &hashes {
+        repo.delete_from_remote(&remote, hash)?;
+        println!("{}  deleted from {remote_name}", util::short_hash(hash));
+    }
+    Ok(())
+}
+
+/// Erase `specs` from the folder and forget them.
+fn erase(repo: &mut Repo, specs: &[String], yes: bool) -> Result<(), String> {
+    let hashes = resolve_all(repo, specs)?;
+    for hash in &hashes {
+        let holders = repo.db.remotes_for_blob(hash)?;
+        if !holders.is_empty() {
+            return Err(format!(
+                "{} is still stored on {}: delete it there first (`mbr drop --from {} {}`)",
+                util::short_hash(hash),
+                holders.join(", "),
+                holders[0],
+                util::short_hash(hash),
+            ));
+        }
+    }
+    println!(
+        "about to erase {} blob(s) from this folder, with every name they had, and forget them:",
+        hashes.len()
+    );
+    for hash in &hashes {
+        let names: Vec<String> = repo
+            .db
+            .list_paths()?
+            .into_iter()
+            .filter(|p| p.is_active() && p.hash == *hash)
+            .map(|p| p.path)
+            .collect();
+        println!("  {}  {}", util::short_hash(hash), names.join(", "));
+    }
+    if !yes && prompt("type 'erase' to confirm", "")? != "erase" {
+        return Err("not confirmed; nothing erased".to_owned());
+    }
+    for hash in &hashes {
+        repo.erase_blob(hash)?;
+    }
+    println!("erased {} blob(s)", hashes.len());
+    Ok(())
+}
+
+// ── tags, dates, fields ──
+
+fn tag_files(repo: &mut Repo, tag: &str, specs: &[String], add: bool) -> Result<(), String> {
+    let tag = mbr::meta::tag(tag)?;
+    let hashes = resolve_all(repo, specs)?;
+    repo.db.batch(|db| {
+        hashes.iter().try_for_each(|hash| {
+            if add {
+                db.add_tag(hash, &tag)
+            } else {
+                db.remove_tag(hash, &tag)
+            }
+        })
+    })?;
+    let done = if add { "tagged" } else { "untagged" };
+    println!("{done} {} blob(s) '{tag}'", hashes.len());
+    Ok(())
+}
+
+fn tag_ls(repo: &mut Repo, spec: Option<&str>) -> Result<(), String> {
+    match spec {
+        Some(spec) => {
+            let hash = repo.resolve_spec(spec)?;
+            for tag in repo.db.blob_meta(&hash).tags {
+                println!("{tag}");
+            }
+        }
+        None => {
+            for (tag, n) in repo.db.tags() {
+                println!("{n:>6}  {tag}");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn date_set(
+    repo: &mut Repo,
+    date: Option<&str>,
+    uncertainty: Option<u64>,
+    specs: &[String],
+) -> Result<(), String> {
+    let date = date
+        .map(|text| {
+            let mut date = mbr::meta::parse_date(text)?;
+            // The moment written, rather than the middle of its span.
+            if let Some(n) = uncertainty {
+                date.at -= date.uncertainty as i64;
+                date.uncertainty = n;
+            }
+            Ok::<_, String>(date)
+        })
+        .transpose()?;
+    let hashes = resolve_all(repo, specs)?;
+    repo.db
+        .batch(|db| hashes.iter().try_for_each(|hash| db.set_date(hash, date)))?;
+    match date {
+        Some(date) => println!(
+            "dated {} blob(s) {}",
+            hashes.len(),
+            mbr::meta::format_date(&date)
+        ),
+        None => println!("cleared the date of {} blob(s)", hashes.len()),
+    }
+    Ok(())
+}
+
+fn field_set(
+    repo: &mut Repo,
+    name: &str,
+    value: Option<&str>,
+    specs: &[String],
+) -> Result<(), String> {
+    let name = mbr::meta::field_name(name)?;
+    let value = value.and_then(mbr::meta::field_value);
+    let hashes = resolve_all(repo, specs)?;
+    repo.db.batch(|db| {
+        hashes
+            .iter()
+            .try_for_each(|hash| db.set_field(hash, &name, value.as_deref()))
+    })?;
+    match value {
+        Some(value) => println!("set {name}={value} on {} blob(s)", hashes.len()),
+        None => println!("cleared {name} on {} blob(s)", hashes.len()),
+    }
+    Ok(())
+}
+
+fn field_ls(repo: &mut Repo, spec: Option<&str>) -> Result<(), String> {
+    match spec {
+        Some(spec) => {
+            let hash = repo.resolve_spec(spec)?;
+            for (name, value) in repo.db.blob_meta(&hash).fields {
+                println!("{name}={value}");
+            }
+        }
+        None => {
+            for (name, n) in repo.db.field_names() {
+                println!("{n:>6}  {name}");
+            }
+        }
+    }
+    Ok(())
+}
+
 fn gc(repo: &mut Repo, purge: bool, older_than: Option<u32>, yes: bool) -> Result<(), String> {
     let cutoff = older_than.map(|days| util::now() - i64::from(days) * 86_400);
     let candidates: Vec<_> = repo
@@ -1464,6 +1786,12 @@ fn apply_sync(repo: &mut Repo, state: &mut AppState, joined: bool) -> Result<(),
     }
     for (path, why) in &applied.skipped {
         println!("skipped  {path}: {why}");
+    }
+    for hash in &applied.erased {
+        println!(
+            "erased   {}  (erased on another device)",
+            util::short_hash(hash)
+        );
     }
     if applied.remotes_changed {
         let password = state.repo(&repo.root).password;

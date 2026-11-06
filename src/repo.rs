@@ -1,7 +1,7 @@
 //! A rubble folder: scanning, the `.mbr/blobs` content store, and the
 //! metadata-backed file listing.
 
-use crate::db::{Db, PathRecord, Remote};
+use crate::db::{BlobMeta, Db, PathRecord, Remote};
 use crate::{rclone, util};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
@@ -64,6 +64,8 @@ pub struct FileStatus {
     pub past_names: Vec<String>,
     /// Blobs this path pointed at before the current one, newest first.
     pub previous_versions: Vec<PreviousVersion>,
+    /// The blob's tags, date and fields.
+    pub meta: BlobMeta,
 }
 
 /// A blob a path pointed at in the past.
@@ -207,6 +209,9 @@ pub struct SyncApplied {
     /// Some remote was added, changed or removed: the rclone settings need
     /// writing again ([`Repo::write_rclone_config`]).
     pub remotes_changed: bool,
+    /// Blobs erased on another device ([`Repo::erase_blob`]) whose local
+    /// copy went too.
+    pub erased: Vec<String>,
 }
 
 /// Suffix of the hidden symlink staged next to a file while it is being
@@ -399,6 +404,7 @@ impl Repo {
     pub fn apply_synced(&mut self) -> Result<SyncApplied, String> {
         let before = self.active_paths()?;
         let remotes = self.db.remote_records()?;
+        let known: Vec<String> = self.db.known_hashes()?;
         self.db.reload()?;
         let after = self.active_paths()?;
         let mut applied = SyncApplied {
@@ -420,6 +426,20 @@ impl Repo {
                 Ok(true) => applied.updated.push(path.clone()),
                 Ok(false) => applied.kept.push(path.clone()),
                 Err(e) => applied.skipped.push((path.clone(), e)),
+            }
+        }
+        // A blob the folder no longer knows of at all, not even as a past
+        // name, was erased.
+        let still: HashSet<String> = self.db.known_hashes()?.into_iter().collect();
+        for hash in known.into_iter().filter(|h| !still.contains(h)) {
+            let blob = self.blob_path(&hash);
+            if blob.is_file() {
+                match remove_blob_file(&blob) {
+                    Ok(()) => applied.erased.push(hash),
+                    Err(e) => applied
+                        .skipped
+                        .push((hash, format!("cannot remove the erased blob: {e}"))),
+                }
             }
         }
         Ok(applied)
@@ -505,6 +525,7 @@ impl Repo {
                 other_names,
                 past_names,
                 previous_versions,
+                meta: self.db.blob_meta(&record.hash),
             });
         }
         statuses.sort_by(|a, b| a.path.cmp(&b.path));
@@ -647,6 +668,47 @@ impl Repo {
                 .map_err(|e| format!("cannot remove {}: {e}", blob.display()))?;
         }
         self.db.forget_blob(hash)
+    }
+
+    /// Erase a blob from this folder and forget it ever was: its local copy
+    /// goes, the files naming it go (and on the devices syncing the folder,
+    /// once they sync), and so do its records, metadata and past names (see
+    /// [`Db::erase_blob`]). Refused while any remote is recorded as holding
+    /// it: delete it there first ([`Repo::delete_from_remote`]), so nothing
+    /// is left behind that the folder no longer knows of.
+    pub fn erase_blob(&mut self, hash: &str) -> Result<(), String> {
+        let holders = self.db.remotes_for_blob(hash)?;
+        if !holders.is_empty() {
+            return Err(format!(
+                "blob {} is still stored on {}: delete it there first",
+                util::short_hash(hash),
+                holders.join(", ")
+            ));
+        }
+        let named: Vec<String> = self
+            .db
+            .list_paths()?
+            .into_iter()
+            .filter(|p| p.is_active() && p.hash == hash)
+            .map(|p| p.path)
+            .collect();
+        for path in &named {
+            // A file changed here since the last scan is left alone: the
+            // next scan records it as a new one.
+            relink(&self.root, path, Some(hash), None)?;
+        }
+        let blob = self.blob_path(hash);
+        if blob.is_file() {
+            remove_blob_file(&blob)
+                .map_err(|e| format!("cannot remove {}: {e}", blob.display()))?;
+        }
+        self.db.erase_blob(hash)
+    }
+
+    /// Delete the copy of `hash` stored on `remote`, and its record.
+    pub fn delete_from_remote(&mut self, remote: &Remote, hash: &str) -> Result<(), String> {
+        self.with_rclone(|| rclone::delete_blob(&remote.target, hash))?;
+        self.db.unset_blob_on_remote(hash, &remote.name)
     }
 
     /// Re-hash the local copy of `hash`; see [`verify_local_blob`].

@@ -22,6 +22,9 @@
 //! blob/<sha256>/<size>          → "1"
 //! on/<remote>/<sha256>          → "1"   the blob is stored on the remote
 //! path/<path>/<µs>/<sha256|->   → "1"   from then on, the path names the blob ("-": nothing)
+//! tag/<sha256>/<tag>            → "1"   the blob is tagged so
+//! date/<sha256>                 → JSON (BlobDate)  the blob's own date
+//! field/<sha256>/<key>          → value            a structured field of the blob
 //! ```
 //!
 //! Remotes of the `local` backend (a disk or directory) are particular to
@@ -29,9 +32,11 @@
 //! `local/<author>/…`: other devices ignore those entries and don't
 //! exchange their values.
 //!
-//! Everything but settings and remotes is carried by the key itself, with
-//! the same one-byte value, so loading never reads more than a handful of
-//! values. A path's history is a log of events that are never rewritten:
+//! Everything but settings, remotes, dates and fields is carried by the
+//! key itself, with the same one-byte value. Dates and fields have a value
+//! of their own so that the last write wins, like any other entry: were
+//! they in the key, two devices setting different ones would each keep
+//! theirs. A path's history is a log of events that are never rewritten:
 //! each event closes the path's previous one.
 //!
 //! The whole store is read into memory on open and kept in step with every
@@ -145,6 +150,33 @@ pub struct PathEvent {
     pub hash: Option<String>,
 }
 
+/// When a blob's content dates from, as opposed to when it was added: a
+/// moment, give or take `uncertainty` seconds (see [`crate::meta`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlobDate {
+    /// Unix seconds.
+    pub at: i64,
+    #[serde(default)]
+    pub uncertainty: u64,
+}
+
+/// What the user said about a blob: tags, its date, structured fields.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlobMeta {
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub tags: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub date: Option<BlobDate>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub fields: BTreeMap<String, String>,
+}
+
+impl BlobMeta {
+    pub fn is_empty(&self) -> bool {
+        self.tags.is_empty() && self.date.is_none() && self.fields.is_empty()
+    }
+}
+
 /// The whole metadata, as backed up (see [`Db::export`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Dump {
@@ -156,6 +188,9 @@ pub struct Dump {
     pub locations: BTreeMap<String, BTreeSet<String>>,
     /// Every path's history, oldest event first.
     pub paths: BTreeMap<String, Vec<PathEvent>>,
+    /// Tags, dates and fields, by blob hash.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub meta: BTreeMap<String, BlobMeta>,
 }
 
 /// The store as a sync with another device sees it: shared between the
@@ -184,6 +219,8 @@ struct Cache {
     /// `(hash, remote)` pairs.
     locations: BTreeSet<(String, String)>,
     paths: BTreeMap<String, Vec<PathEvent>>,
+    /// Only blobs with some metadata have an entry.
+    meta: BTreeMap<String, BlobMeta>,
 }
 
 fn err(e: impl std::fmt::Display) -> String {
@@ -349,6 +386,8 @@ impl Db {
         let mut local_remotes: Vec<(String, iroh_blobs::Hash)> = Vec::new();
         let mut locations: Vec<(String, String, AuthorId)> = Vec::new();
         let mut local_locations: Vec<(String, String)> = Vec::new();
+        let mut dates: Vec<(String, iroh_blobs::Hash)> = Vec::new();
+        let mut fields: Vec<(String, String, iroh_blobs::Hash)> = Vec::new();
         // The newest entry of every key, whoever wrote it.
         let entries: Vec<_> = {
             let mut docs = self.docs();
@@ -394,6 +433,14 @@ impl Db {
                         .push(PathEvent { at, hash });
                     self.clock = self.clock.max(at);
                 }
+                ["tag", hash, tag] => {
+                    let meta = cache.meta.entry(hash.to_owned()).or_default();
+                    meta.tags.insert(tag.to_owned());
+                }
+                ["date", hash] => dates.push((hash.to_owned(), entry.content_hash())),
+                ["field", hash, name] => {
+                    fields.push((hash.to_owned(), name.to_owned(), entry.content_hash()))
+                }
                 _ => {}
             }
         }
@@ -404,6 +451,27 @@ impl Db {
             };
             cache
                 .settings
+                .insert(name, String::from_utf8_lossy(&bytes).into_owned());
+        }
+
+        for (hash, value) in dates {
+            let Some(bytes) = self.value_bytes(value, &hash) else {
+                continue;
+            };
+            match serde_json::from_slice(&bytes) {
+                Ok(date) => cache.meta.entry(hash).or_default().date = Some(date),
+                Err(e) => log::warn!("ignoring the unreadable date of {hash}: {e}"),
+            }
+        }
+        for (hash, name, value) in fields {
+            let Some(bytes) = self.value_bytes(value, &name) else {
+                continue;
+            };
+            cache
+                .meta
+                .entry(hash)
+                .or_default()
+                .fields
                 .insert(name, String::from_utf8_lossy(&bytes).into_owned());
         }
 
@@ -636,8 +704,8 @@ impl Db {
         Ok(())
     }
 
-    /// Forget a blob entirely: its size and every remote record. Path
-    /// events naming it stay, as history.
+    /// Forget a blob entirely: its size, every remote record and its
+    /// metadata. Path events naming it stay, as history.
     pub fn forget_blob(&mut self, hash: &str) -> Result<(), String> {
         for size in self.cache.blobs.remove(hash).unwrap_or_default() {
             self.delete(&key(&["blob", hash, &size.to_string()]))?;
@@ -645,7 +713,44 @@ impl Db {
         for remote in self.remotes_for_blob(hash)? {
             self.unset_blob_on_remote(hash, &remote)?;
         }
+        let meta = self.blob_meta(hash);
+        for tag in &meta.tags {
+            self.remove_tag(hash, tag)?;
+        }
+        self.set_date(hash, None)?;
+        for name in meta.fields.keys() {
+            self.set_field(hash, name, None)?;
+        }
         Ok(())
+    }
+
+    /// Forget a blob and every name it ever had: each event that made a
+    /// path name it now makes the path name nothing, from the same moment
+    /// on. The rest of each path's history stays as it was.
+    pub fn erase_blob(&mut self, hash: &str) -> Result<(), String> {
+        self.batch(|db| {
+            let named: Vec<(String, u64)> = db
+                .cache
+                .paths
+                .iter()
+                .flat_map(|(path, events)| {
+                    events
+                        .iter()
+                        .filter(|e| e.hash.as_deref() == Some(hash))
+                        .map(|e| (path.clone(), e.at))
+                })
+                .collect();
+            for (path, at) in named {
+                let stamp = format!("{at:020}");
+                db.put(&key(&["path", &path, &stamp, REMOVED]), MARKER)?;
+                db.delete(&key(&["path", &path, &stamp, hash]))?;
+                let events = db.cache.paths.entry(path).or_default();
+                for event in events.iter_mut().filter(|e| e.at == at) {
+                    event.hash = None;
+                }
+            }
+            db.forget_blob(hash)
+        })
     }
 
     pub fn has_blob(&mut self, hash: &str) -> Result<bool, String> {
@@ -674,6 +779,131 @@ impl Db {
             known.extend(events.iter().filter_map(|e| e.hash.clone()));
         }
         Ok(known.into_iter().collect())
+    }
+
+    // ── tags, dates, fields ──
+
+    /// The metadata of `hash` (empty if it has none).
+    pub fn blob_meta(&self, hash: &str) -> BlobMeta {
+        self.cache.meta.get(hash).cloned().unwrap_or_default()
+    }
+
+    /// The metadata of every blob that has some, by hash.
+    pub fn all_meta(&self) -> &BTreeMap<String, BlobMeta> {
+        &self.cache.meta
+    }
+
+    /// Every tag in use, with how many blobs have it.
+    pub fn tags(&self) -> BTreeMap<String, usize> {
+        let mut tags = BTreeMap::new();
+        for tag in self.cache.meta.values().flat_map(|m| &m.tags) {
+            *tags.entry(tag.clone()).or_default() += 1;
+        }
+        tags
+    }
+
+    /// Every field name in use, with how many blobs have it.
+    pub fn field_names(&self) -> BTreeMap<String, usize> {
+        let mut names = BTreeMap::new();
+        for name in self.cache.meta.values().flat_map(|m| m.fields.keys()) {
+            *names.entry(name.clone()).or_default() += 1;
+        }
+        names
+    }
+
+    /// Drop the cached metadata of `hash` once there is none left.
+    fn tidy_meta(&mut self, hash: &str) {
+        if self.cache.meta.get(hash).is_some_and(BlobMeta::is_empty) {
+            self.cache.meta.remove(hash);
+        }
+    }
+
+    pub fn add_tag(&mut self, hash: &str, tag: &str) -> Result<(), String> {
+        check_segment(hash)?;
+        check_segment(tag)?;
+        if tag.is_empty() {
+            return Err("a tag can't be empty".to_owned());
+        }
+        if self
+            .cache
+            .meta
+            .get(hash)
+            .is_some_and(|m| m.tags.contains(tag))
+        {
+            return Ok(());
+        }
+        self.put(&key(&["tag", hash, tag]), MARKER)?;
+        let meta = self.cache.meta.entry(hash.to_owned()).or_default();
+        meta.tags.insert(tag.to_owned());
+        Ok(())
+    }
+
+    pub fn remove_tag(&mut self, hash: &str, tag: &str) -> Result<(), String> {
+        if !self
+            .cache
+            .meta
+            .get(hash)
+            .is_some_and(|m| m.tags.contains(tag))
+        {
+            return Ok(());
+        }
+        self.delete(&key(&["tag", hash, tag]))?;
+        if let Some(meta) = self.cache.meta.get_mut(hash) {
+            meta.tags.remove(tag);
+        }
+        self.tidy_meta(hash);
+        Ok(())
+    }
+
+    /// Set the date of `hash`, or clear it.
+    pub fn set_date(&mut self, hash: &str, date: Option<BlobDate>) -> Result<(), String> {
+        check_segment(hash)?;
+        let current = self.cache.meta.get(hash).and_then(|m| m.date);
+        if current == date {
+            return Ok(());
+        }
+        let k = key(&["date", hash]);
+        match date {
+            Some(date) => self.put(&k, &serde_json::to_vec(&date).map_err(err)?)?,
+            None => self.delete(&k)?,
+        }
+        self.cache.meta.entry(hash.to_owned()).or_default().date = date;
+        self.tidy_meta(hash);
+        Ok(())
+    }
+
+    /// Set the field `name` of `hash` to `value`, or clear it.
+    pub fn set_field(&mut self, hash: &str, name: &str, value: Option<&str>) -> Result<(), String> {
+        check_segment(hash)?;
+        check_segment(name)?;
+        if name.is_empty() {
+            return Err("a field needs a name".to_owned());
+        }
+        let current = self
+            .cache
+            .meta
+            .get(hash)
+            .and_then(|m| m.fields.get(name))
+            .map(String::as_str);
+        if current == value {
+            return Ok(());
+        }
+        let k = key(&["field", hash, name]);
+        match value {
+            Some(value) => {
+                self.put(&k, value.as_bytes())?;
+                let meta = self.cache.meta.entry(hash.to_owned()).or_default();
+                meta.fields.insert(name.to_owned(), value.to_owned());
+            }
+            None => {
+                self.delete(&k)?;
+                if let Some(meta) = self.cache.meta.get_mut(hash) {
+                    meta.fields.remove(name);
+                }
+                self.tidy_meta(hash);
+            }
+        }
+        Ok(())
     }
 
     // ── remotes ──
@@ -936,6 +1166,7 @@ impl Db {
                 .collect(),
             locations,
             paths: self.cache.paths.clone(),
+            meta: self.cache.meta.clone(),
         })
     }
 
@@ -960,6 +1191,15 @@ impl Db {
                 for event in events {
                     db.record_path_event(path, event.at, event.hash.as_deref())?;
                     db.clock = db.clock.max(event.at);
+                }
+            }
+            for (hash, meta) in &dump.meta {
+                for tag in &meta.tags {
+                    db.add_tag(hash, tag)?;
+                }
+                db.set_date(hash, meta.date)?;
+                for (name, value) in &meta.fields {
+                    db.set_field(hash, name, Some(value))?;
                 }
             }
             Ok(())
@@ -1193,6 +1433,8 @@ impl Shared {
 fn value_tagged(key: &[u8]) -> bool {
     key.starts_with(b"setting\0")
         || key.starts_with(b"remote\0")
+        || key.starts_with(b"date\0")
+        || key.starts_with(b"field\0")
         || matches!(segments(key).as_deref(), Some(["local", _, "remote", _]))
 }
 
@@ -1372,6 +1614,70 @@ mod tests {
     }
 
     #[test]
+    fn metadata_survives_reopening_and_goes_with_the_blob() {
+        let mut db = TestDb::new("meta");
+        let date = BlobDate {
+            at: 5,
+            uncertainty: 2,
+        };
+        db.upsert_blob("h", 1).unwrap();
+        db.add_tag("h", "a").unwrap();
+        db.add_tag("h", "ab").unwrap();
+        db.add_tag("g", "a").unwrap();
+        db.set_date("h", Some(date)).unwrap();
+        db.set_field("h", "camera", Some("x")).unwrap();
+        db.set_field("h", "camera", Some("y")).unwrap();
+        db.set_field("h", "place", Some("z")).unwrap();
+        db.set_field("h", "place", None).unwrap();
+        db.reopen();
+        let meta = db.blob_meta("h");
+        assert_eq!(meta.tags, BTreeSet::from(["a".to_owned(), "ab".to_owned()]));
+        assert_eq!(meta.date, Some(date));
+        assert_eq!(
+            meta.fields,
+            BTreeMap::from([("camera".to_owned(), "y".to_owned())])
+        );
+        assert_eq!(
+            db.tags(),
+            BTreeMap::from([("a".to_owned(), 2), ("ab".to_owned(), 1)])
+        );
+        assert_eq!(db.field_names().len(), 1);
+
+        db.forget_blob("h").unwrap();
+        db.reopen();
+        assert!(db.blob_meta("h").is_empty());
+        assert_eq!(db.tags().len(), 1);
+    }
+
+    #[test]
+    fn erased_blobs_leave_no_names_behind() {
+        let mut db = TestDb::new("erase");
+        db.upsert_blob("h", 1).unwrap();
+        db.insert_path("p", "old").unwrap();
+        db.insert_path("p", "h").unwrap();
+        db.insert_path("p", "new").unwrap();
+        db.insert_path("q", "h").unwrap();
+        db.add_tag("h", "t").unwrap();
+        db.erase_blob("h").unwrap();
+        db.reopen();
+        assert!(!db.known_hashes().unwrap().contains(&"h".to_owned()));
+        assert!(db.active_path("q").unwrap().is_none());
+        let history: Vec<(String, bool)> = db
+            .list_paths()
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.path == "p")
+            .map(|r| (r.hash.clone(), r.is_active()))
+            .collect();
+        // "old" is closed when "h" came, not when "new" did.
+        assert_eq!(
+            history,
+            [("old".to_owned(), false), ("new".to_owned(), true)]
+        );
+        assert!(db.tags().is_empty());
+    }
+
+    #[test]
     fn known_hashes_include_path_only_blobs() {
         let mut db = TestDb::new("known");
         db.upsert_blob("stored", 1).unwrap();
@@ -1388,6 +1694,16 @@ mod tests {
         db.set_blob_on_remote("h", "a").unwrap();
         db.insert_path("dir/it's here", "h").unwrap();
         db.remove_path("dir/it's here").unwrap();
+        db.add_tag("h", "t").unwrap();
+        db.set_date(
+            "h",
+            Some(BlobDate {
+                at: 1,
+                uncertainty: 0,
+            }),
+        )
+        .unwrap();
+        db.set_field("h", "k", Some("v")).unwrap();
         let dump = db.export().unwrap();
 
         let mut copy = TestDb::new("import");

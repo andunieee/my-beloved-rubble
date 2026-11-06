@@ -20,19 +20,56 @@ holding a copy, shown in red when there are fewer copies than the [minimum](../r
 
 ## Working with selected files
 
+The sidebar has two sections for the selected files.
+
+### On a remote
+
 Pick a remote, then:
 
 - **Upload** sends the selected files that are on this computer to the remote.
-- **Check remote** asks the remote whether it really has each file, and corrects the records if not.
 - **Download** fetches the selected files that are missing here, trying the chosen remote first and then any other
   remote that has them.
+- **Check** asks the remote whether it has each file, of the right size, and corrects the records if not. It is quick:
+  nothing is downloaded.
+- **Verify on remote** downloads the remote's copies and checks their content against their hash, which **Check**
+  can't: it catches a copy that is there but damaged. A damaged copy is deleted from the remote, so uploading again
+  replaces it. It takes as long as downloading the files.
+- **Delete from remote** deletes the remote's copies, after asking. If that leaves a file stored nowhere else, the
+  question says so.
+
+### In this folder
+
+- **Tags**, **Date** and **Fields** open an editor for the selected files' [tags, date and
+  fields](#tags-dates-and-fields).
 - **Free up space** removes this computer's copy of the selected files, to make room. It only does so for files that
   enough remotes (the [minimum](../remotes/#how-many-copies)) are confirmed to hold right now: each remote is asked
   directly, not just the records. The files stay listed and can be downloaded again.
 - **Verify** reads this computer's copies again and checks they still match what was stored. A damaged copy is set
   aside in `.mbr/corrupt/`, so it can be downloaded again from a remote.
-- **Verify on remote** downloads the remote's copies to check them the same way. A damaged copy is deleted from the
-  remote, so uploading again replaces it.
+- **Erase and forget** removes the selected files from the folder for good: this computer's copy, every name they go
+  by, their past names, their tags, dates and fields. Devices syncing the folder erase them too. It is refused while
+  any remote holds them: delete them there first, so nothing is left on a remote that the folder no longer knows
+  about. It asks before erasing, and can't be undone.
+
+## Tags, dates and fields
+
+Files can be described in three ways, shown at the top of their details:
+
+- **Tags**: free text, as many as you like. The editor lists the tags used on other files, to pick from, and takes new
+  ones.
+- **Date**: when the content is from (a photo's day, a letter's date), as opposed to when it was added to the folder.
+  Write it as `2019-05-03 14:30`, `2019-05-03`, `2019-05` or `2019`, in UTC, or pick a day on the calendar. A month or a
+  year alone means the whole of it: mbr keeps the middle of that span and how far either way it reaches.
+- **Fields**: `name: value` pairs, such as `camera: X100V` or `place: Lisbon`. The editor lists the names used on other
+  files, to pick from; pick one or type a new name, then its value. Click a field to change its value.
+
+With several files selected, editing applies to all of them; a field or date that differs between them shows as
+"(varies)".
+
+They describe a file's *content*: every name of the same blob shares them, and a new version of a file (new content
+under the same name) starts without any. They are part of the folder's metadata, so they sync with your other devices
+and are in the metadata backups. From the command line: `mbr tag`, `mbr date` and `mbr field` (see [Command
+line](../cli/)).
 
 ## Keeping files safe
 

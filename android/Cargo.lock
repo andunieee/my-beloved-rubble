@@ -4856,6 +4856,7 @@ dependencies = [
  "log",
  "mybelovedrubble",
  "ndk-context",
+ "serde",
  "serde_json",
  "slint",
  "slint-build",

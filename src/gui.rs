@@ -374,6 +374,9 @@ struct App {
     scan_again: Cell<bool>,
     /// Clears the status bar a while after each message.
     status_timer: slint::Timer,
+    /// The blobs the sidebar last showed: a confirmation asked about
+    /// others is withdrawn.
+    shown_blobs: RefCell<Vec<String>>,
 }
 
 /// A remote in the middle of its setup.
@@ -872,6 +875,7 @@ pub fn run() -> Result<(), slint::PlatformError> {
         pending_folder: RefCell::new(None),
         scan_again: Cell::new(false),
         status_timer: slint::Timer::default(),
+        shown_blobs: RefCell::default(),
     });
 
     // ── message pump for background tasks ──
@@ -1018,6 +1022,57 @@ pub fn run() -> Result<(), slint::PlatformError> {
     {
         let app = app.clone();
         w.on_download_selected(move |remote| app.download_selected(&remote));
+    }
+
+    {
+        let app = app.clone();
+        w.on_ask_delete_from(move |remote| app.ask_delete_from(&remote));
+    }
+    {
+        let app = app.clone();
+        w.on_delete_selected_from(move |remote| app.delete_selected_from(&remote));
+    }
+
+    // the selected blobs, in this folder
+    {
+        let app = app.clone();
+        w.on_add_tag(move |tag| app.add_tag(&tag));
+    }
+    {
+        let app = app.clone();
+        w.on_remove_tag(move |tag| {
+            app.edit_meta("untag", |db, hash| db.remove_tag(hash, &tag));
+        });
+    }
+    {
+        let app = app.clone();
+        w.on_set_date(move |text| app.set_date(&text));
+    }
+    {
+        let app = app.clone();
+        w.on_clear_date(move || {
+            app.edit_meta("clear the date", |db, hash| db.set_date(hash, None));
+        });
+    }
+    {
+        let app = app.clone();
+        w.on_set_field(move |name, value| app.set_field(&name, &value));
+    }
+    {
+        let app = app.clone();
+        w.on_remove_field(move |name| {
+            app.edit_meta("clear the field", |db, hash| {
+                db.set_field(hash, &name, None)
+            });
+        });
+    }
+    {
+        let app = app.clone();
+        w.on_ask_erase(move || app.ask_erase());
+    }
+    {
+        let app = app.clone();
+        w.on_erase_selected(move || app.erase_selected());
     }
 
     // the Activity tab
@@ -1823,9 +1878,302 @@ impl App {
             summary += &format!("\n{unstored} not stored on any remote");
         }
         self.window.set_selection_summary(summary.into());
+        self.show_selection_meta(&statuses, &blobs);
+
+        // A confirmation was about other blobs.
+        let hashes: Vec<String> = blobs.iter().map(|s| s.hash.clone()).collect();
+        if *self.shown_blobs.borrow() != hashes {
+            self.window.set_confirm_erase(false);
+            self.window.set_confirm_remote_delete(false);
+            *self.shown_blobs.borrow_mut() = hashes;
+        }
         drop(statuses);
         drop(selection);
         self.show_detail_preview();
+    }
+
+    /// Show the tags, date and fields of the selected `blobs`, and those in
+    /// use elsewhere to pick from (`statuses` is the whole listing).
+    fn show_selection_meta(&self, statuses: &[repo::FileStatus], blobs: &[&repo::FileStatus]) {
+        const VARIES: &str = "(varies)";
+        let w = &self.window;
+        let tags: BTreeSet<&String> = blobs.iter().flat_map(|s| &s.meta.tags).collect();
+        let dates: BTreeSet<Option<String>> = blobs
+            .iter()
+            .map(|s| s.meta.date.as_ref().map(mbr::meta::format_date))
+            .collect();
+        let date = match dates.len() {
+            0 => String::new(),
+            1 => dates.into_iter().next().flatten().unwrap_or_default(),
+            _ => VARIES.to_owned(),
+        };
+        // Each field's value, when every selected blob has the same one.
+        let mut fields: BTreeMap<&String, Option<&String>> = BTreeMap::new();
+        for s in blobs {
+            for (name, value) in &s.meta.fields {
+                fields
+                    .entry(name)
+                    .and_modify(|v| {
+                        if *v != Some(value) {
+                            *v = None;
+                        }
+                    })
+                    .or_insert(Some(value));
+            }
+        }
+        for (name, value) in fields.iter_mut() {
+            if blobs.iter().any(|s| !s.meta.fields.contains_key(*name)) {
+                *value = None;
+            }
+        }
+        let other_tags: BTreeSet<&String> = statuses
+            .iter()
+            .flat_map(|s| &s.meta.tags)
+            .filter(|t| !tags.contains(t))
+            .collect();
+        let other_fields: BTreeSet<&String> = statuses
+            .iter()
+            .flat_map(|s| s.meta.fields.keys())
+            .filter(|n| !fields.contains_key(n))
+            .collect();
+
+        let strings = |items: Vec<&String>| -> ModelRc<SharedString> {
+            ModelRc::new(VecModel::from(
+                items
+                    .into_iter()
+                    .map(|t| SharedString::from(t.as_str()))
+                    .collect::<Vec<_>>(),
+            ))
+        };
+        w.set_sel_tags_text(
+            tags.iter()
+                .map(|t| t.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+                .into(),
+        );
+        w.set_sel_tags(strings(tags.into_iter().collect()));
+        w.set_sel_date(date.into());
+        let rows: Vec<MetaField> = fields
+            .into_iter()
+            .map(|(name, value)| MetaField {
+                name: name.as_str().into(),
+                value: value.map_or(VARIES, String::as_str).into(),
+            })
+            .collect();
+        w.set_sel_fields(ModelRc::new(VecModel::from(rows)));
+        w.set_known_tags(strings(other_tags.into_iter().collect()));
+        w.set_known_fields(strings(other_fields.into_iter().collect()));
+    }
+
+    // ── tags, dates, fields ──
+
+    /// Change the metadata of every selected blob with `f`, in one batch.
+    fn edit_meta(
+        &self,
+        what: &str,
+        f: impl Fn(&mut mbr::db::Db, &str) -> Result<(), String>,
+    ) -> bool {
+        let hashes = self.selected_hashes();
+        let result = match self.repo.borrow_mut().as_mut() {
+            Some(repo) => repo
+                .db
+                .batch(|db| hashes.iter().try_for_each(|hash| f(db, hash))),
+            None => Err("no folder open".to_owned()),
+        };
+        if let Err(e) = &result {
+            self.error(format!("Cannot {what}: {e}"));
+        }
+        self.refresh();
+        result.is_ok()
+    }
+
+    fn add_tag(&self, text: &str) {
+        let tag = match mbr::meta::tag(text) {
+            Ok(tag) => tag,
+            Err(e) => return self.error(e),
+        };
+        if self.edit_meta("tag", |db, hash| db.add_tag(hash, &tag)) {
+            self.window.set_new_tag(SharedString::default());
+        }
+    }
+
+    fn set_date(&self, text: &str) {
+        let date = match mbr::meta::parse_date(text) {
+            Ok(date) => date,
+            Err(e) => return self.error(e),
+        };
+        if self.edit_meta("set the date", |db, hash| db.set_date(hash, Some(date))) {
+            self.window
+                .set_date_entry(mbr::meta::format_date(&date).into());
+            self.success(format!("Dated {}", mbr::meta::format_date(&date)));
+        }
+    }
+
+    fn set_field(&self, name: &str, value: &str) {
+        let name = match mbr::meta::field_name(name) {
+            Ok(name) => name,
+            Err(e) => return self.error(e),
+        };
+        let value = mbr::meta::field_value(value);
+        if self.edit_meta("set the field", |db, hash| {
+            db.set_field(hash, &name, value.as_deref())
+        }) {
+            self.window.set_field_name(SharedString::default());
+            self.window.set_field_value(SharedString::default());
+        }
+    }
+
+    // ── deleting ──
+
+    /// Ask before deleting the selected blobs from `remote_name`.
+    fn ask_delete_from(&self, remote_name: &str) {
+        let hashes = self.selected_hashes();
+        let (on, last) = {
+            let mut repo = self.repo.borrow_mut();
+            let Some(repo) = repo.as_mut() else { return };
+            let mut on = 0;
+            let mut last = 0;
+            for hash in &hashes {
+                let remotes = repo.db.remotes_for_blob(hash).unwrap_or_default();
+                if !remotes.iter().any(|r| r == remote_name) {
+                    continue;
+                }
+                on += 1;
+                if remotes.len() == 1 && !repo.blob_present(hash) {
+                    last += 1;
+                }
+            }
+            (on, last)
+        };
+        if on == 0 {
+            self.warn(format!(
+                "None of the selected blobs is recorded on '{remote_name}' (Check it first if in doubt)"
+            ));
+            return;
+        }
+        let mut text = format!("Delete {on} blob(s) from '{remote_name}'?");
+        if last > 0 {
+            text += &format!(" {last} of them are stored nowhere else: they will be LOST.");
+        }
+        self.window.set_confirm_remote_text(text.into());
+        self.window.set_confirm_remote_delete(true);
+    }
+
+    /// Delete the selected blobs recorded on `remote_name` from it.
+    fn delete_selected_from(&self, remote_name: &str) {
+        self.window.set_confirm_remote_delete(false);
+        let (Some(remote), Some(config_path)) = (self.remote(remote_name), self.config_path())
+        else {
+            return;
+        };
+        let hashes: Vec<String> = {
+            let mut repo = self.repo.borrow_mut();
+            let Some(repo) = repo.as_mut() else { return };
+            self.selected_hashes()
+                .into_iter()
+                .filter(|h| {
+                    repo.db
+                        .remotes_for_blob(h)
+                        .is_ok_and(|r| r.iter().any(|r| r == remote_name))
+                })
+                .collect()
+        };
+        let title = format!("Delete {} blob(s) from '{remote_name}'", hashes.len());
+        self.enqueue(title, move |ctx| {
+            let total = hashes.len();
+            let mut deleted = 0;
+            let mut failed = None;
+            for (i, hash) in hashes.into_iter().enumerate() {
+                if ctx.cancelled() {
+                    break;
+                }
+                ctx.progress(i, total, util::short_hash(&hash));
+                let result = mbr::rclone::with_config(&config_path, || {
+                    mbr::rclone::delete_blob(&remote.target, &hash)
+                });
+                match result {
+                    Ok(()) => {
+                        deleted += 1;
+                        // Not there any more: recorded like a check finding
+                        // it gone.
+                        ctx.send(Msg::Checked {
+                            remote: remote.name.clone(),
+                            hash,
+                            result: Ok(None),
+                        });
+                    }
+                    Err(e) => {
+                        failed.get_or_insert(e);
+                    }
+                }
+            }
+            match failed {
+                None => (
+                    Level::Success,
+                    format!("Deleted {deleted} blob(s) from '{}'", remote.name),
+                ),
+                Some(e) => (
+                    Level::Error,
+                    format!(
+                        "Deleted {deleted} of {total} from '{}'; error: {e}",
+                        remote.name
+                    ),
+                ),
+            }
+        });
+    }
+
+    /// Ask before erasing the selected blobs, or say why they can't be.
+    fn ask_erase(&self) {
+        let hashes = self.selected_hashes();
+        let stored: BTreeSet<String> = {
+            let mut repo = self.repo.borrow_mut();
+            let Some(repo) = repo.as_mut() else { return };
+            hashes
+                .iter()
+                .flat_map(|h| repo.db.remotes_for_blob(h).unwrap_or_default())
+                .collect()
+        };
+        let names = self
+            .statuses
+            .borrow()
+            .iter()
+            .filter(|s| hashes.contains(&s.hash))
+            .count();
+        let (text, allowed) = if stored.is_empty() {
+            (
+                format!(
+                    "Erase {} blob(s) from this folder, delete {names} file(s) naming them, and forget them ever were? Devices syncing the folder erase them too. This can't be undone.",
+                    hashes.len()
+                ),
+                true,
+            )
+        } else {
+            (
+                format!(
+                    "Still stored on {}: delete them there first (On a remote → Delete from remote), then erase.",
+                    stored.into_iter().collect::<Vec<_>>().join(", ")
+                ),
+                false,
+            )
+        };
+        self.window.set_confirm_erase_text(text.into());
+        self.window.set_confirm_erase_allowed(allowed);
+        self.window.set_confirm_erase(true);
+    }
+
+    fn erase_selected(&self) {
+        self.window.set_confirm_erase(false);
+        let hashes = self.selected_hashes();
+        self.with_repo("erase", |repo| {
+            for hash in &hashes {
+                repo.erase_blob(hash)?;
+            }
+            Ok(format!("Erased {} blob(s)", hashes.len()))
+        });
+        self.selection.borrow_mut().clear();
+        self.refresh();
     }
 
     // ── previews ──
@@ -2564,6 +2912,12 @@ impl App {
             }
             if !applied.skipped.is_empty() {
                 text += &format!("; {} skipped", applied.skipped.len());
+            }
+            if !applied.erased.is_empty() {
+                text += &format!(
+                    "; {} blob(s) erased elsewhere removed",
+                    applied.erased.len()
+                );
             }
             if applied.remotes_changed {
                 match repo.write_rclone_config(password.as_ref().map(|p| p.expose_secret())) {
