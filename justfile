@@ -65,17 +65,25 @@ android-build action="build":
     # bindgen reads librclone's header for the Android target.
     export BINDGEN_EXTRA_CLANG_ARGS="--sysroot=$toolchain/../sysroot"
 
-    # signed with CARGO_APK_RELEASE_KEYSTORE if set, otherwise with ~/.android/debug.keystore,
-    # which can't upgrade an install of the github release apk (uninstall that first)
-    if [ -z "${CARGO_APK_RELEASE_KEYSTORE:-}" ]; then
-        export CARGO_APK_RELEASE_KEYSTORE="$HOME/.android/debug.keystore"
-        export CARGO_APK_RELEASE_KEYSTORE_PASSWORD=android
-        if [ ! -f "$CARGO_APK_RELEASE_KEYSTORE" ]; then
-            mkdir -p "$HOME/.android"
-            keytool -genkeypair -keystore "$CARGO_APK_RELEASE_KEYSTORE" \
-                -storepass android -alias androiddebugkey -keypass android \
-                -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
-        fi
+    # Local builds and GitHub releases sign with the same release key, kept
+    # outside the repository. CI supplies it through the workflow's secrets;
+    # locally ~/android-release/env.sh (or the two CARGO_APK_* variables)
+    # supplies it instead. Never fall back to a throwaway debug key: an APK
+    # signed with a different key cannot upgrade an existing install.
+    if [ -f "$HOME/android-release/env.sh" ]; then
+        . "$HOME/android-release/env.sh"
+    fi
+    export CARGO_APK_RELEASE_KEYSTORE="${CARGO_APK_RELEASE_KEYSTORE:-${ANDROID_KEYSTORE:-$HOME/android-release/release.jks}}"
+    if [ -z "${CARGO_APK_RELEASE_KEYSTORE_PASSWORD:-}" ]; then
+        CARGO_APK_RELEASE_KEYSTORE_PASSWORD="${ANDROID_KEYSTORE_PASSWORD:-}"
+    fi
+    if [ -z "$CARGO_APK_RELEASE_KEYSTORE_PASSWORD" ] && [ -f "$HOME/android-release/keystore.password" ]; then
+        CARGO_APK_RELEASE_KEYSTORE_PASSWORD="$(tr -d '\r\n' < "$HOME/android-release/keystore.password")"
+    fi
+    export CARGO_APK_RELEASE_KEYSTORE_PASSWORD
+    if [ ! -f "$CARGO_APK_RELEASE_KEYSTORE" ] || [ -z "$CARGO_APK_RELEASE_KEYSTORE_PASSWORD" ]; then
+        echo "set CARGO_APK_RELEASE_KEYSTORE and CARGO_APK_RELEASE_KEYSTORE_PASSWORD (or keep ~/android-release/{release.jks,keystore.password})" >&2
+        exit 1
     fi
 
     cargo apk build --release --lib

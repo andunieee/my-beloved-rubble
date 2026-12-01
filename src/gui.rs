@@ -2779,7 +2779,13 @@ impl App {
             }
         };
         let name = match name.trim() {
-            "" => format!("device {}", &id[..8]),
+            "" => self
+                .repo
+                .borrow()
+                .as_ref()
+                .and_then(|repo| repo.db.devices().get(&id).cloned())
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| format!("device {}", &id[..8])),
             name => name.to_owned(),
         };
         {
@@ -2930,6 +2936,8 @@ impl App {
             }
             Ok(text)
         });
+        // A sync may have brought device announcements into the roster.
+        self.refresh_peers();
     }
 
     /// Rebuild the Peers tab.
@@ -2938,6 +2946,7 @@ impl App {
         let Some(root) = self.root() else {
             w.set_device_id(SharedString::default());
             w.set_peer_rows(ModelRc::default());
+            w.set_known_peers(ModelRc::default());
             w.set_nearby_peers(ModelRc::default());
             w.set_knocking_peers(ModelRc::default());
             w.set_discovering(false);
@@ -2970,6 +2979,12 @@ impl App {
         w.set_peer_rows(ModelRc::new(VecModel::from(rows)));
 
         let self_id = peers::device_id(&key);
+        let announced = self
+            .repo
+            .borrow()
+            .as_ref()
+            .map(|repo| repo.db.devices())
+            .unwrap_or_default();
         let knocking = self.knocking.borrow();
         let nearby_map = self.nearby.borrow();
         // A knocking device found on the network too gets its name from there.
@@ -2978,14 +2993,40 @@ impl App {
             .filter(|id| !known.contains_key(*id))
             .map(|id| NearbyPeer {
                 id: id.as_str().into(),
-                name: nearby_map.get(id).map(String::as_str).unwrap_or("").into(),
+                name: nearby_map
+                    .get(id)
+                    .or_else(|| announced.get(id))
+                    .map(String::as_str)
+                    .unwrap_or("")
+                    .into(),
             })
             .collect();
         w.set_knocking_peers(ModelRc::new(VecModel::from(knocking_peers)));
-        let nearby: Vec<NearbyPeer> = nearby_map
+        // The synced roster reaches devices on other networks, unlike mDNS.
+        // It only suggests devices: the user still adds each one explicitly.
+        let known_peers: Vec<NearbyPeer> = announced
             .iter()
             .filter(|(id, _)| {
                 **id != self_id && !known.contains_key(*id) && !knocking.contains(*id)
+            })
+            .map(|(id, name)| NearbyPeer {
+                id: id.as_str().into(),
+                name: if name.is_empty() {
+                    nearby_map.get(id).map(String::as_str).unwrap_or("")
+                } else {
+                    name.as_str()
+                }
+                .into(),
+            })
+            .collect();
+        w.set_known_peers(ModelRc::new(VecModel::from(known_peers)));
+        let nearby: Vec<NearbyPeer> = nearby_map
+            .iter()
+            .filter(|(id, _)| {
+                **id != self_id
+                    && !known.contains_key(*id)
+                    && !knocking.contains(*id)
+                    && !announced.contains_key(*id)
             })
             .map(|(id, name)| NearbyPeer {
                 id: id.as_str().into(),

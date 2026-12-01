@@ -1655,7 +1655,14 @@ fn peer_add(repo: &Repo, id: &str, name: Option<String>) -> Result<(), String> {
     if peers::device_id(&peers::node_key(repo_state)) == id {
         return Err("that is this device's own id".to_owned());
     }
-    let name = name.unwrap_or_else(|| format!("device {}", &id[..8]));
+    let name = name.unwrap_or_else(|| {
+        repo.db
+            .devices()
+            .get(&id)
+            .cloned()
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| format!("device {}", &id[..8]))
+    });
     repo_state
         .peers
         .insert(id.clone(), Peer { name: name.clone() });
@@ -1683,12 +1690,31 @@ fn peer_rm(repo: &Repo, peer: &str) -> Result<(), String> {
 }
 
 fn peer_ls(repo: &Repo) -> Result<(), String> {
-    let state = AppState::load().repo(&repo.root);
+    let mut app = AppState::load();
+    let self_id = peers::device_id(&peers::node_key(app.repo_mut(&repo.root)));
+    app.save()?;
+    let state = app.repo(&repo.root);
     if state.peers.is_empty() {
         println!("no peers (`mbr peer add <id>`; `mbr peer id` shows this device's)");
     }
     for (id, peer) in &state.peers {
         println!("{:<20} {id}", peer.name);
+    }
+    let announced = repo.db.devices();
+    let known: Vec<_> = announced
+        .iter()
+        .filter(|(id, _)| **id != self_id && !state.peers.contains_key(*id))
+        .collect();
+    if !known.is_empty() {
+        println!("known devices (not added):");
+        for (id, name) in known {
+            let name = if name.is_empty() {
+                "device"
+            } else {
+                name.as_str()
+            };
+            println!("{name:<20} {id}");
+        }
     }
     Ok(())
 }

@@ -127,6 +127,17 @@ fn folders_sync_once_both_sides_agree() {
     let applied = b.repo.apply_synced().unwrap();
     assert_eq!(applied.updated, ["one.txt", "sub/two.txt"]);
     assert!(applied.remotes_changed);
+    // Both devices announced themselves in the document, and the values
+    // carrying their names were exchanged along with the entries.
+    a.repo.db.reload().unwrap();
+    let a_devices = a.repo.db.devices();
+    let b_devices = b.repo.db.devices();
+    for id in [a.node.id(), b.node.id()] {
+        assert!(a_devices.contains_key(&id), "A doesn't know {id}");
+        assert!(b_devices.contains_key(&id), "B doesn't know {id}");
+        assert!(!a_devices[&id].is_empty());
+        assert!(!b_devices[&id].is_empty());
+    }
     assert_eq!(active_paths(&mut b.repo), ["one.txt", "sub/two.txt"]);
     // Linked, but the content is on A (or its remotes) only.
     assert_eq!(

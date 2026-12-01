@@ -16,6 +16,7 @@
 //!
 //! ```text
 //! setting/<key>                 → value
+//! device/<endpoint-id>          → name
 //! remote/<name>                 → JSON (RemoteRecord)
 //! local/<author>/remote/<name>  → JSON (RemoteRecord)  this device's only
 //! local/<author>/on/<remote>/<sha256> → "1"            the same for locations
@@ -32,8 +33,8 @@
 //! `local/<author>/…`: other devices ignore those entries and don't
 //! exchange their values.
 //!
-//! Everything but settings, remotes, dates and fields is carried by the
-//! key itself, with the same one-byte value. Dates and fields have a value
+//! Everything but settings, devices, remotes, dates and fields is carried by
+//! the key itself, with the same one-byte value. Dates and fields have a value
 //! of their own so that the last write wins, like any other entry: were
 //! they in the key, two devices setting different ones would each keep
 //! theirs. A path's history is a log of events that are never rewritten:
@@ -213,6 +214,8 @@ struct Docs {
 #[derive(Default)]
 struct Cache {
     settings: BTreeMap<String, String>,
+    /// Devices that announced themselves in this folder, by endpoint id.
+    devices: BTreeMap<String, String>,
     remotes: BTreeMap<String, RemoteRecord>,
     /// Every size recorded for each blob (normally exactly one).
     blobs: BTreeMap<String, BTreeSet<u64>>,
@@ -382,6 +385,7 @@ impl Db {
         let me = self.author.id().to_string();
         let mut cache = Cache::default();
         let mut settings: Vec<(String, iroh_blobs::Hash)> = Vec::new();
+        let mut devices: Vec<(String, iroh_blobs::Hash)> = Vec::new();
         let mut remotes: Vec<(String, iroh_blobs::Hash, AuthorId)> = Vec::new();
         let mut local_remotes: Vec<(String, iroh_blobs::Hash)> = Vec::new();
         let mut locations: Vec<(String, String, AuthorId)> = Vec::new();
@@ -404,6 +408,7 @@ impl Db {
             };
             match parts[..] {
                 ["setting", name] => settings.push((name.to_owned(), entry.content_hash())),
+                ["device", id] => devices.push((id.to_owned(), entry.content_hash())),
                 ["remote", name] => {
                     remotes.push((name.to_owned(), entry.content_hash(), entry.author()))
                 }
@@ -452,6 +457,15 @@ impl Db {
             cache
                 .settings
                 .insert(name, String::from_utf8_lossy(&bytes).into_owned());
+        }
+
+        for (id, hash) in devices {
+            let Some(bytes) = self.value_bytes(hash, &id) else {
+                continue;
+            };
+            cache
+                .devices
+                .insert(id, String::from_utf8_lossy(&bytes).into_owned());
         }
 
         for (hash, value) in dates {
@@ -1127,6 +1141,15 @@ impl Db {
             .collect())
     }
 
+    // ── devices ──
+
+    /// Devices that have announced themselves in this folder's metadata,
+    /// by endpoint id. Being listed here does not make a device a peer:
+    /// the user still adds it explicitly on each side.
+    pub fn devices(&self) -> BTreeMap<String, String> {
+        self.cache.devices.clone()
+    }
+
     // ── settings ──
 
     pub fn setting(&mut self, key: &str) -> Result<Option<String>, String> {
@@ -1220,8 +1243,8 @@ impl Drop for Db {
 
 /// The store's half of a sync (see [`crate::peers`]): iroh-docs' set
 /// reconciliation over the entries, then the values some entries name
-/// (settings, remotes) that one side lacks. Callable from any thread; the
-/// [`Db`] sees what a sync brought in after [`Db::reload`].
+/// (settings, devices, remotes) that one side lacks. Callable from any
+/// thread; the [`Db`] sees what a sync brought in after [`Db::reload`].
 impl Shared {
     /// The folder's namespace.
     pub async fn namespace(&self) -> NamespaceId {
@@ -1236,8 +1259,54 @@ impl Shared {
         Ok(replica.secret_key().map_err(err)?.to_bytes())
     }
 
-    /// Whether the store records anything besides settings: files, blobs or
-    /// remotes. A folder that doesn't can join another device's.
+    /// Announce this device in the folder's synced metadata. Every peer
+    /// learns the device's id and name, but still has to add it explicitly
+    /// before syncing with it. Writing the same name again is a no-op.
+    pub async fn announce_device(&self, id: &str, name: &str) -> Result<(), String> {
+        check_segment(id)?;
+        let key = key(&["device", id]);
+        let value = name.as_bytes();
+        let hash = iroh_blobs::Hash::new(value);
+        let mut docs = self.docs.lock().await;
+        let namespace = docs.namespace;
+        let entries = docs
+            .store
+            .get_many(
+                namespace,
+                Query::single_latest_per_key().key_exact(&key).build(),
+            )
+            .map_err(err)?;
+        let mut unchanged = false;
+        for entry in entries {
+            let entry = entry.map_err(err)?;
+            if entry.content_hash() == hash
+                && entry.content_len() == value.len() as u64
+                && self.blobs.has(hash).await.map_err(err)?
+            {
+                unchanged = true;
+                break;
+            }
+        }
+        if unchanged {
+            return Ok(());
+        }
+        self.blobs
+            .add_bytes(value.to_vec())
+            .with_named_tag(&key)
+            .await
+            .map_err(err)?;
+        let mut replica = docs.store.open_replica(&namespace).map_err(err)?;
+        replica
+            .insert(&key, &self.author, hash, value.len() as u64)
+            .await
+            .map_err(err)?;
+        drop(docs);
+        self.flush().await
+    }
+
+    /// Whether the store records anything besides settings and device
+    /// announcements: files, blobs or remotes. A folder that doesn't can
+    /// join another device's.
     pub async fn holds_files(&self) -> Result<bool, String> {
         let mut docs = self.docs.lock().await;
         let namespace = docs.namespace;
@@ -1247,7 +1316,10 @@ impl Shared {
             .map_err(err)?;
         for entry in entries {
             let key = entry.map_err(err)?.key().to_vec();
-            if !key.starts_with(b"setting\0") && !key.starts_with(b"local\0") {
+            if !key.starts_with(b"setting\0")
+                && !key.starts_with(b"device\0")
+                && !key.starts_with(b"local\0")
+            {
                 return Ok(true);
             }
         }
@@ -1284,7 +1356,9 @@ impl Shared {
                         entry.content_len(),
                     ));
                 }
-            } else if !entry.key().starts_with(b"setting\0") {
+            } else if !entry.key().starts_with(b"setting\0")
+                && !entry.key().starts_with(b"device\0")
+            {
                 return Err("this folder has files now: it can't join another".to_owned());
             }
         }
@@ -1432,6 +1506,7 @@ impl Shared {
 /// [`Db::put`]).
 fn value_tagged(key: &[u8]) -> bool {
     key.starts_with(b"setting\0")
+        || key.starts_with(b"device\0")
         || key.starts_with(b"remote\0")
         || key.starts_with(b"date\0")
         || key.starts_with(b"field\0")
@@ -1518,6 +1593,24 @@ mod tests {
         assert!(!b.starts_with(&a));
         assert_eq!(segments(&b).unwrap(), ["remote", "drive2"]);
         assert!(check_segment("a\0b").is_err());
+    }
+
+    #[test]
+    fn devices_are_announced_and_reloaded() {
+        let mut db = TestDb::new("devices");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(db.shared().announce_device("abc", "phone"))
+            .unwrap();
+        // The same announcement is a no-op, and a folder with only one can
+        // still join another device's folder.
+        rt.block_on(db.shared().announce_device("abc", "phone"))
+            .unwrap();
+        db.reload().unwrap();
+        assert_eq!(db.devices().get("abc").map(String::as_str), Some("phone"));
+        assert!(!db.rt.block_on(db.shared().holds_files()).unwrap());
     }
 
     #[test]

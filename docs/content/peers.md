@@ -25,6 +25,10 @@ While **Settings → Peers** is open, mbr also looks for other mbr devices on th
 **Add a peer** with the name each one announces, and **Add** adds one without typing its id. This is how to bring a
 folder to a new device without copying long ids around.
 
+Devices that have joined the folder also announce themselves in its synced metadata. Every device sees those
+announcements under **Add a peer**, even on another network, with the name the device calls itself. The list is only a
+suggestion: adding still has to happen on both sides.
+
 To bring a folder to a new device, start a new, empty mbr folder there, and add the two devices to each other. The empty
 folder *joins* the other's: everything it recorded is replaced by the other device's metadata, and every file appears as
 a link, dangling until its content is downloaded from a remote. A folder that has files of its own never joins another,

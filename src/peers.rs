@@ -15,10 +15,12 @@
 //!    is sent the namespace secret and adopts it, dropping its own (when
 //!    neither records anything, the smaller namespace joins). Two folders
 //!    that both record files are different folders and never merge.
-//! 3. iroh-docs set reconciliation of the entries ([`Shared::process`]).
-//! 4. Each side asks for the values it lacks (settings, remotes: the other
-//!    entries carry everything in their key), and gets those the other
-//!    side's entries name.
+//! 3. Each device announces itself in the entries, then iroh-docs set
+//!    reconciliation ([`Shared::process`]) shares those announcements with
+//!    every peer. They are suggestions: adding a device is still explicit.
+//! 4. Each side asks for the values it lacks (settings, devices, remotes:
+//!    the other entries carry everything in their key), and gets those the
+//!    other side's entries name.
 //!
 //! The master password never travels: each device has it typed, and
 //! checks it against the check the metadata carries
@@ -138,9 +140,10 @@ pub fn check_device_id(id: &str) -> Result<String, String> {
         .map_err(|_| format!("'{}' is not a device id", id.trim()))
 }
 
-/// What this device calls itself in discovery, if anything: a hostname,
-/// so other devices can suggest a friendlier name than the id.
-fn local_name() -> Option<UserData> {
+/// What this device calls itself in discovery and in the folder's synced
+/// roster, if anything: a hostname, so other devices can suggest a
+/// friendlier name than the id.
+fn local_name() -> Option<String> {
     let name = ["MBR_DEVICE_NAME", "HOSTNAME", "COMPUTERNAME"]
         .iter()
         .find_map(|key| std::env::var(key).ok())
@@ -150,7 +153,7 @@ fn local_name() -> Option<UserData> {
     if name.is_empty() {
         return None;
     }
-    UserData::try_from(name.to_owned()).ok()
+    Some(name.to_owned())
 }
 
 type Listener = Arc<dyn Fn(Event) + Send + Sync>;
@@ -165,6 +168,8 @@ pub struct Node {
     shared: Shared,
     peers: Arc<Mutex<BTreeSet<EndpointId>>>,
     listener: Listener,
+    /// What this device announces to the folder's other devices.
+    name: String,
 }
 
 impl Node {
@@ -184,12 +189,16 @@ impl Node {
             .build()
             .map_err(|e| e.to_string())?;
         let known = MemoryLookup::new();
+        let name = local_name();
         let (endpoint, mdns) = rt.block_on(async {
             let mut builder = Endpoint::builder(presets::N0)
                 .secret_key(SecretKey::from_bytes(&key))
                 .alpns(vec![ALPN.to_vec()])
                 .address_lookup(known.clone());
-            if let Some(name) = local_name() {
+            if let Some(name) = name
+                .as_ref()
+                .and_then(|n| UserData::try_from(n.clone()).ok())
+            {
                 builder = builder.user_data_for_address_lookup(name);
             }
             let endpoint = builder
@@ -226,6 +235,7 @@ impl Node {
             shared,
             peers: Arc::default(),
             listener: Arc::new(listener),
+            name: name.unwrap_or_else(|| "mbr device".to_owned()),
         };
         node.set_peers(peers);
         node.rt.spawn(accept_loop(
@@ -233,6 +243,8 @@ impl Node {
             node.shared.clone(),
             node.peers.clone(),
             node.listener.clone(),
+            node.endpoint.id(),
+            node.name.clone(),
         ));
         if let Some(mdns) = mdns {
             let listener = node.listener.clone();
@@ -297,8 +309,10 @@ impl Node {
             self.shared.clone(),
             self.listener.clone(),
         );
+        let me = self.endpoint.id();
+        let name = self.name.clone();
         self.rt.spawn(async move {
-            let result = dial(&endpoint, &shared, id).await;
+            let result = dial(&endpoint, &shared, id, me, &name).await;
             listener(outcome(id, result));
         });
     }
@@ -309,7 +323,13 @@ impl Node {
         let id = peer
             .parse::<EndpointId>()
             .map_err(|_| format!("'{peer}' is not a device id"))?;
-        let result = self.rt.block_on(dial(&self.endpoint, &self.shared, id));
+        let result = self.rt.block_on(dial(
+            &self.endpoint,
+            &self.shared,
+            id,
+            self.endpoint.id(),
+            &self.name,
+        ));
         (self.listener)(outcome(id, result.clone()));
         result
     }
@@ -339,9 +359,16 @@ async fn accept_loop(
     shared: Shared,
     peers: Arc<Mutex<BTreeSet<EndpointId>>>,
     listener: Listener,
+    me: EndpointId,
+    name: String,
 ) {
     while let Some(incoming) = endpoint.accept().await {
-        let (shared, peers, listener) = (shared.clone(), peers.clone(), listener.clone());
+        let (shared, peers, listener, name) = (
+            shared.clone(),
+            peers.clone(),
+            listener.clone(),
+            name.clone(),
+        );
         tokio::spawn(async move {
             let connection = match incoming.await {
                 Ok(connection) => connection,
@@ -364,9 +391,10 @@ async fn accept_loop(
             }
             // Syncs run side by side: two devices commonly dial each
             // other at once, and waiting for one another would deadlock.
-            let result = tokio::time::timeout(SYNC_TIMEOUT, accept(&shared, &connection))
-                .await
-                .unwrap_or_else(|_| Err("the sync took too long".to_owned()));
+            let result =
+                tokio::time::timeout(SYNC_TIMEOUT, accept(&shared, &connection, me, &name))
+                    .await
+                    .unwrap_or_else(|_| Err("the sync took too long".to_owned()));
             listener(outcome(peer, result));
         });
     }
@@ -377,6 +405,8 @@ async fn dial(
     endpoint: &Endpoint,
     shared: &Shared,
     peer: EndpointId,
+    me: EndpointId,
+    name: &str,
 ) -> Result<SyncReport, String> {
     let connection = tokio::time::timeout(CONNECT_TIMEOUT, endpoint.connect(peer, ALPN))
         .await
@@ -385,7 +415,7 @@ async fn dial(
     let synced = tokio::time::timeout(SYNC_TIMEOUT, async {
         let (send, recv) = connection.open_bi().await.map_err(|e| e.to_string())?;
         let mut channel = Channel { send, recv };
-        let result = session(shared, &mut channel, peer, true).await;
+        let result = session(shared, &mut channel, peer, me, name, true).await;
         channel.end(&result).await;
         result
     })
@@ -397,10 +427,23 @@ async fn dial(
 }
 
 /// Sync with the peer that dialed `connection`.
-async fn accept(shared: &Shared, connection: &Connection) -> Result<SyncReport, String> {
+async fn accept(
+    shared: &Shared,
+    connection: &Connection,
+    me: EndpointId,
+    name: &str,
+) -> Result<SyncReport, String> {
     let (send, recv) = connection.accept_bi().await.map_err(|e| e.to_string())?;
     let mut channel = Channel { send, recv };
-    let result = session(shared, &mut channel, connection.remote_id(), false).await;
+    let result = session(
+        shared,
+        &mut channel,
+        connection.remote_id(),
+        me,
+        name,
+        false,
+    )
+    .await;
     channel.end(&result).await;
     // The dialer closes the connection once it has read everything.
     tokio::time::timeout(Duration::from_secs(10), connection.closed())
@@ -485,6 +528,8 @@ async fn session(
     shared: &Shared,
     channel: &mut Channel,
     peer: EndpointId,
+    me: EndpointId,
+    name: &str,
     dialer: bool,
 ) -> Result<SyncReport, String> {
     let mut report = SyncReport::default();
@@ -537,6 +582,10 @@ async fn session(
             channel.send(&Message::Join { secret }).await?;
         }
     }
+
+    // Announce after any join: the namespace may have changed, and this
+    // device must appear in the document both sides are about to reconcile.
+    shared.announce_device(&me.to_string(), name).await?;
 
     // 3. Reconcile the entries.
     let from = *peer.as_bytes();

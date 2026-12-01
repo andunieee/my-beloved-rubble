@@ -62,7 +62,7 @@ mbr config password               set the master password (before any
 mbr peer id                       this device's id, to add it elsewhere
 mbr peer add <id> [--name NAME]   sync with a device (which adds this one too)
 mbr peer rm <id|name>             stop syncing with a device
-mbr peer ls                       list the peers
+mbr peer ls                       list the peers, and devices announced in the folder but not added
 mbr sync [--watch]                scan, then sync with every peer; --watch
                                   keeps syncing every minute
 mbr metadata status               where metadata is backed up, and when

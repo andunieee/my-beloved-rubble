@@ -74,8 +74,8 @@ export struct PeerRow {
     ok: bool,
 }
 
-// A device that isn't a peer yet: found on the local network, or one that
-// tried to sync this folder.
+// A device that isn't a peer yet: announced in the folder's metadata, found
+// on the local network, or one that tried to sync this folder.
 export struct NearbyPeer {
     id: string,
     name: string,
@@ -849,6 +849,8 @@ export component AppWindow inherits Window {
     in-out property <string> device-id: "";
     in-out property <[PeerRow]> peer-rows: [];
     in-out property <int> peer-count: 0;
+    // Devices that announced themselves in this folder's synced metadata.
+    in-out property <[NearbyPeer]> known-peers: [];
     // Devices found on this local network, to suggest adding them.
     in-out property <[NearbyPeer]> nearby-peers: [];
     // Devices that tried to sync this folder without being peers.
@@ -2488,6 +2490,52 @@ width: Side.text-width;
                                             spacing: 1px;
                                             Text {
                                                 text: peer.name != "" ? peer.name : "Another device";
+                                                font-size: 12px;
+                                                font-weight: 600;
+                                                overflow: elide;
+                                            }
+                                            Text {
+                                                text: peer.id;
+                                                font-size: 11px;
+                                                overflow: elide;
+                                                color: Palette.foreground.transparentize(35%);
+                                            }
+                                        }
+                                        Button {
+                                            text: "Add";
+                                            primary: true;
+                                            enabled: !root.busy;
+                                            clicked => { root.add-peer(peer.id, peer.name); }
+                                        }
+                                    }
+                                }
+                            }
+                            if root.known-peers.length > 0: VerticalLayout {
+                                spacing: 6px;
+                                Text {
+                                    text: "IN THIS FOLDER";
+                                    font-size: 11px;
+                                    font-weight: 600;
+                                    color: Palette.foreground.transparentize(30%);
+                                }
+                                Hint {
+                                    text: "These devices announced themselves in the folder's synced metadata. Add one to sync with it.";
+                                }
+                                for peer in root.known-peers: Rectangle {
+                                    border-width: 1px;
+                                    border-color: Palette.border;
+                                    border-radius: 6px;
+                                    background: Palette.background.darker(0.02);
+                                    height: known-row.preferred-height;
+
+                                    known-row := HorizontalLayout {
+                                        padding: 8px;
+                                        spacing: 8px;
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            spacing: 1px;
+                                            Text {
+                                                text: peer.name != "" ? peer.name : "A device in this folder";
                                                 font-size: 12px;
                                                 font-weight: 600;
                                                 overflow: elide;

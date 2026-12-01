@@ -279,32 +279,22 @@ jobs:
       - name: install cargo-apk
         run: cargo install cargo-apk --version 0.10.0 --locked
 
-      # cargo-apk refuses to build a release APK without a keystore. A
-      # keystore kept in secrets lets new APKs upgrade earlier installs;
-      # without one, sign with a throwaway key so the artifact still runs.
+      # Local builds and releases sign with the same release key, kept in
+      # repository secrets. Never sign with a throwaway key: an APK signed
+      # with a different key cannot upgrade an existing install.
       - name: prepare signing key
         env:
           KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
         run: |
-          keystore="$RUNNER_TEMP/release.keystore"
-          if [[ -n "$KEYSTORE_BASE64" ]]; then
-            if [[ -z "$KEYSTORE_PASSWORD" ]]; then
-              echo "ANDROID_KEYSTORE_BASE64 is set, but ANDROID_KEYSTORE_PASSWORD is not" >&2
-              exit 1
-            fi
-            printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$keystore"
-            password="$KEYSTORE_PASSWORD"
-          else
-            password="$(openssl rand -hex 16)"
-            keytool -genkeypair -keystore "$keystore" \
-              -storepass "$password" -alias mbr -keypass "$password" \
-              -keyalg RSA -keysize 2048 -validity 10000 \
-              -dname "CN=My Beloved Rubble"
-            echo "::warning::ANDROID_KEYSTORE_BASE64 is not set; signing with a throwaway key, so this APK cannot upgrade an earlier install"
+          if [[ -z "$KEYSTORE_BASE64" || -z "$KEYSTORE_PASSWORD" ]]; then
+            echo "ANDROID_KEYSTORE_BASE64 and ANDROID_KEYSTORE_PASSWORD must both be set" >&2
+            exit 1
           fi
+          keystore="$RUNNER_TEMP/release.keystore"
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$keystore"
           echo "CARGO_APK_RELEASE_KEYSTORE=$keystore" >> "$GITHUB_ENV"
-          echo "CARGO_APK_RELEASE_KEYSTORE_PASSWORD=$password" >> "$GITHUB_ENV"
+          echo "CARGO_APK_RELEASE_KEYSTORE_PASSWORD=$KEYSTORE_PASSWORD" >> "$GITHUB_ENV"
 
       # Same as the build job, for both manifests: cargo-apk turns the
       # version into the APK's versionName and versionCode.
