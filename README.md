@@ -195,7 +195,7 @@ A sync is iroh-docs set reconciliation of the entries, then an exchange of the f
 
 ## Releases
 
-Pushing a `v*` tag (`just release` tags the version in `Cargo.toml`) builds and publishes a GitHub release with `.tar.gz` archives for Linux and macOS (x86_64 and arm64), a Windows x86_64 installer, and an Android arm64 APK. Each archive holds both binaries, `mbr` and `my-beloved-rubble` (and a `My Beloved Rubble.app` bundle on macOS); the release also carries a `SHA256SUMS` file. Running the `release` workflow by hand builds the same artifacts without publishing a release.
+Releases are versioned by their git tag: `just release 1.2.3` tags and pushes `v1.2.3`, which builds and publishes a GitHub release with `.tar.gz` archives for Linux (x86_64 and arm64), a Windows x86_64 installer, and an Android arm64 APK. Each archive holds both binaries, `mbr` and `my-beloved-rubble`; the release also carries a `SHA256SUMS` file. The version in `Cargo.toml` is a `0.0.0` placeholder: the workflow stamps the tag's version into the builds, so the binaries and the APK report it. Running the `release` workflow by hand with a version builds the same artifacts without publishing a release.
 
 The Android APK is signed with a throwaway key unless the repository has `ANDROID_KEYSTORE_BASE64` (a base64-encoded keystore) and `ANDROID_KEYSTORE_PASSWORD` secrets, in which case that key is used so new APKs can upgrade earlier installs.
 

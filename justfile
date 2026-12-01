@@ -140,11 +140,21 @@ screenshots:
 docs:
     zola --root docs serve
 
-# tag the version in Cargo.toml and push the tag, which publishes a github release
-release:
+# tag a release (just release 1.2.3) and push the tag, which publishes a github release
+release version:
     #!/usr/bin/env bash
     set -euo pipefail
-    tag="v$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n1)"
+    version="{{version}}"
+    version="${version#v}"
+    if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+        echo "expected a version like 1.2.3, got '{{version}}'" >&2
+        exit 1
+    fi
+    tag="v$version"
+    if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+        echo "$tag already exists" >&2
+        exit 1
+    fi
     git tag "$tag"
     git push origin "$tag"
     echo "pushed $tag"

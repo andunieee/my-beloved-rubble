@@ -1,6 +1,8 @@
 [package]
 name = "mybelovedrubble"
-version = "0.1.1"
+# Releases are versioned by their git tag (v1.2.3): the release workflow
+# stamps that version in before building. Locally the crate is always 0.0.0.
+version = "0.0.0"
 edition = "2024"
 license = "AGPL-3.0-or-later"
 
