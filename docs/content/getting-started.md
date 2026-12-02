@@ -23,7 +23,9 @@ photos. Then click **Rescan**. Every new file is stored in `.mbr/blobs/`, named 
 link to it, so it still opens like a normal file.
 
 **Add files…** (**+** on a phone) picks files to copy into the folder and scans it for you. On Android you can also
-share files with My Beloved Rubble from any other app: they land in the open folder.
+share files with My Beloved Rubble from any other app: they land in the open folder. A file that is already there
+under the same name, with the same content, is skipped rather than added twice; one with the same name but other
+content is added as `name (2)`.
 
 From then on the app knows each file's size, when it was added and where copies of it are kept. Renaming, moving and
 deleting files works as usual; the next scan records what changed.

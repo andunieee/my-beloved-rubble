@@ -705,6 +705,97 @@ impl Repo {
         self.db.erase_blob(hash)
     }
 
+    /// Remove one name of a blob: the file `path` goes, and is recorded as
+    /// removed (on the devices syncing the folder too, once they sync).
+    /// The blob stays: under its other names, or else as an old version
+    /// (see [`Repo::unreferenced_blobs`]). Refused if the file was changed
+    /// here since the last scan.
+    pub fn remove_name(&mut self, path: &str) -> Result<(), String> {
+        let record = self
+            .db
+            .active_path(path)?
+            .ok_or_else(|| format!("{path} is not a tracked file"))?;
+        if !relink(&self.root, path, Some(&record.hash), None)? {
+            return Err(format!("{path} changed since the last scan: rescan first"));
+        }
+        self.db.remove_path(path)
+    }
+
+    /// Rename (or move) the file `from` to `to`, a path in the folder
+    /// (folders in it are made as needed). Returns the new path, cleaned
+    /// up (see [`clean_path`]). Refused if `to` is taken, or `from` was
+    /// changed here since the last scan.
+    pub fn rename(&mut self, from: &str, to: &str) -> Result<String, String> {
+        let to = clean_path(to)?;
+        if to == from {
+            return Ok(to);
+        }
+        let record = self
+            .db
+            .active_path(from)?
+            .ok_or_else(|| format!("{from} is not a tracked file"))?;
+        let taken = self.db.active_path(&to)?.is_some()
+            || std::fs::symlink_metadata(self.root.join(&to)).is_ok();
+        if taken {
+            return Err(format!("{to} already exists"));
+        }
+        if !relink(&self.root, &to, None, Some(&record.hash))? {
+            return Err(format!("{to} already exists"));
+        }
+        match relink(&self.root, from, Some(&record.hash), None) {
+            Ok(true) => {}
+            outcome => {
+                relink(&self.root, &to, Some(&record.hash), None).ok();
+                return Err(match outcome {
+                    Err(e) => e,
+                    _ => format!("{from} changed since the last scan: rescan first"),
+                });
+            }
+        }
+        self.db.batch(|db| {
+            db.remove_path(from)?;
+            db.insert_path(&to, &record.hash)
+        })?;
+        Ok(to)
+    }
+
+    /// Make every file naming blob `old` name `new` instead (stored with
+    /// [`store_file`], of `size` bytes), as a new version of each: `old`
+    /// stays as their previous version. `new` takes over the tags, date
+    /// and fields of `old`. Files changed here since the last scan are left
+    /// alone. Returns the files changed.
+    pub fn replace_blob(&mut self, old: &str, new: &str, size: u64) -> Result<Vec<String>, String> {
+        let root = self.root.clone();
+        let named: Vec<String> = self
+            .db
+            .list_paths()?
+            .into_iter()
+            .filter(|p| p.is_active() && p.hash == old)
+            .map(|p| p.path)
+            .collect();
+        let meta = self.db.blob_meta(old);
+        self.db.batch(|db| {
+            db.upsert_blob(new, size)?;
+            for tag in &meta.tags {
+                db.add_tag(new, tag)?;
+            }
+            if meta.date.is_some() {
+                db.set_date(new, meta.date)?;
+            }
+            for (name, value) in &meta.fields {
+                db.set_field(new, name, Some(value))?;
+            }
+            let mut changed = Vec::new();
+            for path in named {
+                if relink(&root, &path, Some(old), Some(new))? {
+                    db.insert_path(&path, new)?;
+                    changed.push(path);
+                }
+            }
+            Ok(changed)
+        })
+    }
+
     /// Delete the copy of `hash` stored on `remote`, and its record.
     pub fn delete_from_remote(&mut self, remote: &Remote, hash: &str) -> Result<(), String> {
         self.with_rclone(|| rclone::delete_blob(&remote.target, hash))?;
@@ -1183,11 +1274,12 @@ pub fn ingest_tree(root: &Path) -> Result<Vec<ScannedEntry>, String> {
 /// Put the file `src` at the top of the folder at `root`, called `name`
 /// or, if that is taken, `name (2)`, `name (3)`… (before the extension);
 /// the next scan ingests it. It is copied, or moved with `take`. Returns
-/// its path in the folder.
+/// its path in the folder, or `None` if one of those names already holds
+/// the same content: then nothing is added (and with `take`, `src` goes).
 ///
 /// A copy is written under a dot name first, which scans skip, so a scan
 /// never ingests half a file.
-pub fn add_file(root: &Path, src: &Path, name: &str, take: bool) -> Result<String, String> {
+pub fn add_file(root: &Path, src: &Path, name: &str, take: bool) -> Result<Option<String>, String> {
     let name = Path::new(name)
         .file_name()
         .map(|n| n.to_string_lossy())
@@ -1198,8 +1290,34 @@ pub fn add_file(root: &Path, src: &Path, name: &str, take: bool) -> Result<Strin
     } else {
         bare.to_owned()
     };
-    let dest = free_path(root, &name);
     let fail = |e: std::io::Error| format!("cannot add {}: {e}", src.display());
+    // Hashed only if some name is taken, and then only once.
+    let mut src_hash = None;
+    let mut dest = None;
+    for candidate in name_candidates(root, &name) {
+        let Ok(meta) = std::fs::symlink_metadata(&candidate) else {
+            dest = Some(candidate);
+            break;
+        };
+        let here = if meta.file_type().is_symlink() {
+            blob_link_hash(&candidate)
+        } else if meta.is_file() && std::fs::metadata(src).is_ok_and(|m| m.len() == meta.len()) {
+            Some(util::sha256_file(&candidate)?)
+        } else {
+            None
+        };
+        let Some(here) = here else { continue };
+        if src_hash.is_none() {
+            src_hash = Some(util::sha256_file(src)?);
+        }
+        if src_hash.as_ref() == Some(&here) {
+            if take {
+                std::fs::remove_file(src).map_err(fail)?;
+            }
+            return Ok(None);
+        }
+    }
+    let dest = dest.expect("names never run out");
     if !(take && std::fs::rename(src, &dest).is_ok()) {
         let mut partial = OsString::from(".");
         partial.push(dest.file_name().unwrap());
@@ -1214,20 +1332,60 @@ pub fn add_file(root: &Path, src: &Path, name: &str, take: bool) -> Result<Strin
             std::fs::remove_file(src).map_err(fail)?;
         }
     }
-    Ok(rel_str(dest.strip_prefix(root).unwrap()))
+    Ok(Some(rel_str(dest.strip_prefix(root).unwrap())))
 }
 
-/// `dir/name`, or the first of `dir/name (2)`, `dir/name (3)`… that is free.
-fn free_path(dir: &Path, name: &str) -> PathBuf {
+/// `dir/name`, then `dir/name (2)`, `dir/name (3)`… without end.
+fn name_candidates<'a>(dir: &'a Path, name: &'a str) -> impl Iterator<Item = PathBuf> + 'a {
     let (stem, ext) = match name.rfind('.') {
         Some(dot) if dot > 0 => name.split_at(dot),
         _ => (name, ""),
     };
     std::iter::once(name.to_owned())
-        .chain((2..).map(|n| format!("{stem} ({n}){ext}")))
+        .chain((2..).map(move |n| format!("{stem} ({n}){ext}")))
         .map(|name| dir.join(name))
-        .find(|path| std::fs::symlink_metadata(path).is_err())
-        .unwrap()
+}
+
+/// Move the file at `file` into the blob store under `root` (or drop it,
+/// if that content is already stored), read-only. Returns its hash and
+/// size. Pure filesystem — safe off-thread; record it with
+/// [`Repo::replace_blob`].
+pub fn store_file(root: &Path, file: &Path) -> Result<(String, u64), String> {
+    let hash = util::sha256_file(file)?;
+    let size = std::fs::metadata(file)
+        .map_err(|e| format!("cannot stat {}: {e}", file.display()))?
+        .len();
+    let blob = blob_path_in(root, &hash);
+    if blob.is_file() {
+        std::fs::remove_file(file).ok();
+    } else {
+        std::fs::create_dir_all(blob.parent().unwrap())
+            .and_then(|()| make_readonly(file))
+            .and_then(|()| std::fs::rename(file, &blob))
+            .map_err(|e| format!("cannot move {} into blob store: {e}", file.display()))?;
+    }
+    Ok((hash, size))
+}
+
+/// A path typed by the user for a file in the folder, `/`-separated:
+/// slashes at either end dropped, `\` taken as `/`. Refused if it would
+/// leave the folder or hide from scans (a part starting with a dot).
+fn clean_path(path: &str) -> Result<String, String> {
+    let path = path.trim().replace('\\', "/");
+    let parts: Vec<&str> = path
+        .trim_matches('/')
+        .split('/')
+        .filter(|p| !p.is_empty())
+        .collect();
+    if parts.is_empty() {
+        return Err("the new name is empty".to_owned());
+    }
+    if let Some(part) = parts.iter().find(|p| p.starts_with('.')) {
+        return Err(format!(
+            "'{part}': names starting with a dot are not tracked"
+        ));
+    }
+    Ok(parts.join("/"))
 }
 
 /// Move a regular file into the blob store and symlink it back. Returns

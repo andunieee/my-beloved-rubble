@@ -160,15 +160,15 @@ fn added_files_get_a_free_name_and_are_ingested() {
     let src = outside.join("photo.jpg");
     fs::write(&src, "second").unwrap();
     let added = mbr::repo::add_file(&root, &src, "photo.jpg", false).unwrap();
-    assert_eq!(added, "photo (2).jpg");
+    assert_eq!(added.as_deref(), Some("photo (2).jpg"));
     assert!(src.exists(), "a copy leaves the original");
     fs::write(outside.join("taken"), "third").unwrap();
     let added = mbr::repo::add_file(&root, &outside.join("taken"), "photo.jpg", true).unwrap();
-    assert_eq!(added, "photo (3).jpg");
+    assert_eq!(added.as_deref(), Some("photo (3).jpg"));
     assert!(!outside.join("taken").exists(), "a move takes the original");
     // Names can't climb out of the folder or hide from the scan.
     let added = mbr::repo::add_file(&root, &src, "../.secret", false).unwrap();
-    assert_eq!(added, "_secret");
+    assert_eq!(added.as_deref(), Some("_secret"));
 
     let mut added = repo.scan().unwrap().added;
     added.sort();
@@ -177,4 +177,141 @@ fn added_files_get_a_free_name_and_are_ingested() {
         fs::read_to_string(root.join("photo (3).jpg")).unwrap(),
         "third"
     );
+}
+
+#[test]
+fn adding_a_file_already_there_under_its_name_skips_it() {
+    let tmp = TempDir::new("add-again");
+    let root = tmp.0.join("folder");
+    let outside = tmp.0.join("outside");
+    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(root.join("photo.jpg"), "first").unwrap();
+    let mut repo = Repo::init(&root).unwrap();
+    repo.scan().unwrap();
+
+    // Same name, same content: already there (as a blob link).
+    let same = outside.join("photo.jpg");
+    fs::write(&same, "first").unwrap();
+    assert_eq!(
+        mbr::repo::add_file(&root, &same, "photo.jpg", false).unwrap(),
+        None
+    );
+    // Same name, other content: added next to it.
+    let other = outside.join("other");
+    fs::write(&other, "second").unwrap();
+    let added = mbr::repo::add_file(&root, &other, "photo.jpg", false).unwrap();
+    assert_eq!(added.as_deref(), Some("photo (2).jpg"));
+    // ...and that one, not yet scanned, is found again too; a move of
+    // something already there takes the original all the same.
+    assert_eq!(
+        mbr::repo::add_file(&root, &other, "photo.jpg", true).unwrap(),
+        None
+    );
+    assert!(!other.exists());
+    // Same content under another name is a new name.
+    let added = mbr::repo::add_file(&root, &same, "copy.jpg", false).unwrap();
+    assert_eq!(added.as_deref(), Some("copy.jpg"));
+
+    let mut added = repo.scan().unwrap().added;
+    added.sort();
+    assert_eq!(added, ["copy.jpg", "photo (2).jpg"]);
+}
+
+#[test]
+fn a_name_can_be_removed_leaving_the_blob() {
+    let tmp = TempDir::new("remove-name");
+    let root = &tmp.0;
+    fs::write(root.join("a.txt"), "same").unwrap();
+    fs::create_dir_all(root.join("dir")).unwrap();
+    fs::write(root.join("dir/b.txt"), "same").unwrap();
+    let mut repo = Repo::init(root).unwrap();
+    repo.scan().unwrap();
+    let hash = active(&mut repo, "a.txt").hash;
+
+    repo.remove_name("dir/b.txt").unwrap();
+    assert!(!root.join("dir").exists(), "the emptied folder goes too");
+    assert!(repo.blob_present(&hash));
+    let a = active(&mut repo, "a.txt");
+    assert!(a.other_names.is_empty());
+    assert_eq!(a.past_names, ["dir/b.txt"]);
+    assert!(repo.scan().unwrap().is_empty());
+    assert!(repo.remove_name("dir/b.txt").is_err());
+
+    // The last name: the blob stays, as an old version.
+    repo.remove_name("a.txt").unwrap();
+    assert!(repo.status().unwrap().is_empty());
+    assert_eq!(repo.unreferenced_blobs().unwrap()[0].hash, hash);
+
+    // A file changed since the last scan is left alone.
+    fs::write(root.join("c.txt"), "c").unwrap();
+    repo.scan().unwrap();
+    fs::remove_file(root.join("c.txt")).unwrap();
+    fs::write(root.join("c.txt"), "changed").unwrap();
+    assert!(repo.remove_name("c.txt").is_err());
+    assert_eq!(fs::read_to_string(root.join("c.txt")).unwrap(), "changed");
+}
+
+#[test]
+fn files_can_be_renamed_and_moved() {
+    let tmp = TempDir::new("rename");
+    let root = &tmp.0;
+    fs::write(root.join("a.txt"), "a").unwrap();
+    fs::write(root.join("b.txt"), "b").unwrap();
+    let mut repo = Repo::init(root).unwrap();
+    repo.scan().unwrap();
+    let hash = active(&mut repo, "a.txt").hash;
+
+    let to = repo.rename("a.txt", " /deep\\er/folder/a2.txt/ ").unwrap();
+    assert_eq!(to, "deep/er/folder/a2.txt");
+    assert!(is_symlink(&root.join(&to)));
+    assert_eq!(fs::read_to_string(root.join(&to)).unwrap(), "a");
+    assert!(!root.join("a.txt").exists());
+    let moved = active(&mut repo, &to);
+    assert_eq!(moved.hash, hash);
+    assert_eq!(moved.past_names, ["a.txt"]);
+    assert!(repo.scan().unwrap().is_empty());
+
+    // And back up, the emptied folders going.
+    repo.rename(&to, "a.txt").unwrap();
+    assert!(!root.join("deep").exists());
+    assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "a");
+
+    assert!(repo.rename("a.txt", "b.txt").is_err(), "taken");
+    assert!(
+        repo.rename("a.txt", "b.txt/inside").is_err(),
+        "b.txt is a file"
+    );
+    assert!(repo.rename("a.txt", "dir/.hidden").is_err());
+    assert!(repo.rename("a.txt", "../out").is_err());
+    assert!(repo.rename("a.txt", "/").is_err());
+    assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "a");
+    assert!(repo.scan().unwrap().is_empty());
+}
+
+#[test]
+fn a_blob_can_be_replaced_by_a_new_version() {
+    let tmp = TempDir::new("replace");
+    let root = &tmp.0;
+    fs::write(root.join("a.txt"), "big content").unwrap();
+    fs::write(root.join("b.txt"), "big content").unwrap();
+    let mut repo = Repo::init(root).unwrap();
+    repo.scan().unwrap();
+    let old = active(&mut repo, "a.txt").hash;
+    repo.db.add_tag(&old, "beach").unwrap();
+
+    let file = root.join(".mbr/tmp/new");
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(&file, "small").unwrap();
+    let (new, size) = mbr::repo::store_file(root, &file).unwrap();
+    assert_eq!(size, 5);
+    let mut changed = repo.replace_blob(&old, &new, size).unwrap();
+    changed.sort();
+    assert_eq!(changed, ["a.txt", "b.txt"]);
+    assert_eq!(fs::read_to_string(root.join("b.txt")).unwrap(), "small");
+    let a = active(&mut repo, "a.txt");
+    assert_eq!(a.hash, new);
+    assert_eq!(a.previous_versions[0].hash, old);
+    assert!(a.meta.tags.contains("beach"));
+    assert!(repo.scan().unwrap().is_empty());
 }

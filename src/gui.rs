@@ -111,12 +111,17 @@ enum Msg {
         result: Result<Vec<repo::ScannedEntry>, String>,
     },
     /// Files picked on the desktop were copied into the folder at `root`:
-    /// their paths there, and what went wrong with the others.
+    /// their paths there, how many were already there, and what went
+    /// wrong with the others.
     Added {
         root: PathBuf,
         added: Vec<String>,
+        skipped: usize,
         failed: Vec<String>,
     },
+    /// Blob `old` was shrunk into `new`, of `size` bytes, now in the blob
+    /// store: its files are to name `new`.
+    Shrunk { old: String, new: String, size: u64 },
     /// A background task ended.
     Done,
     /// The running action got further: `done` of `total` items, `doing`
@@ -223,6 +228,7 @@ impl Msg {
                 | Msg::VerifiedLocal { .. }
                 | Msg::VerifiedRemote { .. }
                 | Msg::MetadataUploaded { .. }
+                | Msg::Shrunk { .. }
         )
     }
 }
@@ -374,9 +380,9 @@ struct App {
     scan_again: Cell<bool>,
     /// Clears the status bar a while after each message.
     status_timer: slint::Timer,
-    /// The blobs the sidebar last showed: a confirmation asked about
+    /// The files the sidebar last showed: a confirmation asked about
     /// others is withdrawn.
-    shown_blobs: RefCell<Vec<String>>,
+    shown_selection: RefCell<Vec<String>>,
 }
 
 /// A remote in the middle of its setup.
@@ -875,7 +881,7 @@ pub fn run() -> Result<(), slint::PlatformError> {
         pending_folder: RefCell::new(None),
         scan_again: Cell::new(false),
         status_timer: slint::Timer::default(),
-        shown_blobs: RefCell::default(),
+        shown_selection: RefCell::default(),
     });
 
     // ── message pump for background tasks ──
@@ -1073,6 +1079,29 @@ pub fn run() -> Result<(), slint::PlatformError> {
     {
         let app = app.clone();
         w.on_erase_selected(move || app.erase_selected());
+    }
+    {
+        let app = app.clone();
+        w.on_ask_remove_names(move || app.ask_remove_names());
+    }
+    {
+        let app = app.clone();
+        w.on_remove_names(move || app.remove_names());
+    }
+    {
+        let app = app.clone();
+        w.on_rename_file(move |index, to| app.rename_file(index.max(0) as usize, &to));
+    }
+    {
+        let app = app.clone();
+        w.on_shrink_selected(move || app.shrink_selected());
+    }
+    {
+        let app = app.clone();
+        w.on_show_duplicates(move |only| {
+            app.window.set_duplicates_only(only);
+            app.refresh();
+        });
     }
 
     // the Activity tab
@@ -1721,17 +1750,19 @@ impl App {
         }
         self.status(format!("Adding {} file(s)…", files.len()));
         self.spawn(move |tx| {
-            let (mut added, mut failed) = (Vec::new(), Vec::new());
+            let (mut added, mut skipped, mut failed) = (Vec::new(), 0, Vec::new());
             for file in files {
                 let name = file.file_name().unwrap_or_default().to_string_lossy();
                 match repo::add_file(&root, &file, &name, false) {
-                    Ok(path) => added.push(path),
+                    Ok(Some(path)) => added.push(path),
+                    Ok(None) => skipped += 1,
                     Err(e) => failed.push(e),
                 }
             }
             tx.send(Msg::Added {
                 root,
                 added,
+                skipped,
                 failed,
             })
             .ok();
@@ -1759,7 +1790,7 @@ impl App {
         let Ok(entries) = std::fs::read_dir(&inbox) else {
             return;
         };
-        let (mut added, mut failed) = (0, Vec::new());
+        let (mut added, mut skipped, mut failed) = (0, 0, Vec::new());
         // Each file waits in a directory of its own; one still being
         // copied has a dot name.
         for dir in entries.flatten() {
@@ -1773,26 +1804,32 @@ impl App {
             {
                 let name = file.file_name().to_string_lossy().into_owned();
                 match repo::add_file(&root, &file.path(), &name, true) {
-                    Ok(_) => added += 1,
+                    Ok(Some(_)) => added += 1,
+                    Ok(None) => skipped += 1,
                     Err(e) => failed.push(e),
                 }
             }
             std::fs::remove_dir(dir.path()).ok();
         }
-        if added > 0 || !failed.is_empty() {
-            self.scan_added(added, &failed);
+        if added > 0 || skipped > 0 || !failed.is_empty() {
+            self.scan_added(added, skipped, &failed);
         }
     }
 
     /// Scan the folder for the `added` files just put in it, reporting the
-    /// ones that `failed`.
-    fn scan_added(&self, added: usize, failed: &[String]) {
+    /// `skipped` ones (already there) and the ones that `failed`.
+    fn scan_added(&self, added: usize, skipped: usize, failed: &[String]) {
         if added > 0 {
             if self.scanning.get() {
                 self.scan_again.set(true);
             } else {
                 self.rescan();
             }
+        }
+        if skipped > 0 {
+            self.status(format!(
+                "{skipped} file(s) already in the folder under the same name, not added again"
+            ));
         }
         if let Some(first) = failed.first() {
             for e in failed {
@@ -1880,12 +1917,19 @@ impl App {
         self.window.set_selection_summary(summary.into());
         self.show_selection_meta(&statuses, &blobs);
 
-        // A confirmation was about other blobs.
-        let hashes: Vec<String> = blobs.iter().map(|s| s.hash.clone()).collect();
-        if *self.shown_blobs.borrow() != hashes {
+        let shrinkable = blobs
+            .iter()
+            .filter(|s| s.present_locally && mbr::shrink::kind(&s.path).is_some())
+            .count();
+        self.window.set_selection_shrinkable(shrinkable as i32);
+
+        // A confirmation was about other files.
+        let paths: Vec<String> = chosen.iter().map(|(_, s)| s.path.clone()).collect();
+        if *self.shown_selection.borrow() != paths {
             self.window.set_confirm_erase(false);
             self.window.set_confirm_remote_delete(false);
-            *self.shown_blobs.borrow_mut() = hashes;
+            self.window.set_confirm_remove_names(false);
+            *self.shown_selection.borrow_mut() = paths;
         }
         drop(statuses);
         drop(selection);
@@ -2174,6 +2218,161 @@ impl App {
         });
         self.selection.borrow_mut().clear();
         self.refresh();
+    }
+
+    /// The paths of the selected rows, in display order.
+    fn selected_paths(&self) -> Vec<String> {
+        let selection = self.selection.borrow();
+        self.statuses
+            .borrow()
+            .iter()
+            .filter(|s| selection.paths.contains(&s.path))
+            .map(|s| s.path.clone())
+            .collect()
+    }
+
+    /// Ask before removing the selected names, saying which blobs would be
+    /// left with none.
+    fn ask_remove_names(&self) {
+        let paths = self.selected_paths();
+        let statuses = self.statuses.borrow();
+        let orphaned = statuses
+            .iter()
+            .filter(|s| paths.contains(&s.path))
+            .filter(|s| s.other_names.iter().all(|n| paths.contains(n)))
+            .map(|s| s.hash.as_str())
+            .collect::<HashSet<_>>()
+            .len();
+        let mut text = format!(
+            "Remove {} name(s)? The files go from this folder, and from the devices syncing it; their content stays under its other names.",
+            paths.len()
+        );
+        if orphaned > 0 {
+            text += &format!(
+                " {orphaned} blob(s) would have no name left: they stay only as old versions (see Clean up old versions)."
+            );
+        }
+        self.window.set_confirm_remove_names_text(text.into());
+        self.window.set_confirm_remove_names(true);
+    }
+
+    fn remove_names(&self) {
+        self.window.set_confirm_remove_names(false);
+        let paths = self.selected_paths();
+        self.with_repo("remove names", |repo| {
+            let mut failed = Vec::new();
+            for path in &paths {
+                if let Err(e) = repo.remove_name(path) {
+                    failed.push(e);
+                }
+            }
+            let removed = paths.len() - failed.len();
+            Ok(match failed.first() {
+                None => (Level::Success, format!("Removed {removed} name(s)")),
+                Some(e) => (
+                    Level::Error,
+                    format!("Removed {removed} of {} name(s); {e}", paths.len()),
+                ),
+            })
+        });
+        self.selection.borrow_mut().clear();
+        self.refresh();
+    }
+
+    /// Rename (or move) the file listed at `index` to `to`.
+    fn rename_file(&self, index: usize, to: &str) {
+        let Some(from) = self.statuses.borrow().get(index).map(|s| s.path.clone()) else {
+            return;
+        };
+        let renamed = match self.repo.borrow_mut().as_mut() {
+            Some(repo) => repo.rename(&from, to),
+            None => return,
+        };
+        match renamed {
+            Ok(to) => {
+                self.window.set_renaming(false);
+                let mut selection = self.selection.borrow_mut();
+                selection.paths = BTreeSet::from([to.clone()]);
+                selection.anchor = Some(to.clone());
+                drop(selection);
+                self.success(format!("Renamed {from} to {to}"));
+                self.refresh();
+            }
+            Err(e) => self.error(format!("Cannot rename {from}: {e}")),
+        }
+    }
+
+    /// Shrink the selected images (and, with ffmpeg, videos) that are
+    /// here, each into a new version of its files.
+    fn shrink_selected(&self) {
+        let Some(root) = self.root() else { return };
+        let jobs: Vec<(String, String, u64)> = {
+            let mut seen = HashSet::new();
+            let selection = self.selection.borrow();
+            self.statuses
+                .borrow()
+                .iter()
+                .filter(|s| selection.paths.contains(&s.path))
+                .filter(|s| s.present_locally && mbr::shrink::kind(&s.path).is_some())
+                .filter(|s| seen.insert(s.hash.clone()))
+                .map(|s| (s.hash.clone(), s.path.clone(), s.size))
+                .collect()
+        };
+        if jobs.is_empty() {
+            self.warn("None of the selected files is an image or video here to shrink");
+            return;
+        }
+        let title = format!("Shrink {} file(s)", jobs.len());
+        self.enqueue(title, move |ctx| {
+            let total = jobs.len();
+            let (mut shrunk, mut saved, mut kept) = (0, 0, 0);
+            let mut failed = None;
+            for (i, (hash, path, before)) in jobs.into_iter().enumerate() {
+                if ctx.cancelled() {
+                    break;
+                }
+                ctx.progress(i, total, path.as_str());
+                let mut shown = 0;
+                let mut progress = |share: f32| {
+                    let percent = (share * 100.0) as u32;
+                    if percent != shown {
+                        shown = percent;
+                        ctx.progress(i, total, format!("{path} · {percent}%"));
+                    }
+                };
+                let result =
+                    mbr::shrink::shrink(&root, &hash, &path, &mut progress, &|| ctx.cancelled())
+                        .and_then(|file| file.map(|f| repo::store_file(&root, &f)).transpose());
+                match result {
+                    Ok(Some((new, size))) => {
+                        shrunk += 1;
+                        saved += before.saturating_sub(size);
+                        ctx.send(Msg::Shrunk {
+                            old: hash,
+                            new,
+                            size,
+                        });
+                    }
+                    Ok(None) => kept += 1,
+                    Err(e) => {
+                        failed.get_or_insert(e);
+                    }
+                }
+            }
+            let mut text = format!(
+                "Shrank {shrunk} file(s), {} smaller",
+                util::format_size(saved)
+            );
+            let mut level = Level::Success;
+            if kept > 0 {
+                text += &format!("; {kept} would not get smaller, left as they are");
+            }
+            if let Some(e) = failed {
+                text += &format!("; error: {e}");
+                level = Level::Error;
+            }
+            (level, text)
+        });
     }
 
     // ── previews ──
@@ -4129,12 +4328,21 @@ impl App {
             Msg::Added {
                 root,
                 added,
+                skipped,
                 failed,
             } => {
                 if self.root().as_ref() == Some(&root) {
-                    self.scan_added(added.len(), &failed);
+                    self.scan_added(added.len(), skipped, &failed);
                 }
             }
+            Msg::Shrunk { old, new, size } => self.with_repo("record the shrunk file", |repo| {
+                let changed = repo.replace_blob(&old, &new, size)?;
+                Ok(format!(
+                    "Shrank {} to {}",
+                    changed.join(", "),
+                    util::format_size(size)
+                ))
+            }),
             Msg::Done => {
                 let left = self.tasks.get().saturating_sub(1);
                 self.tasks.set(left);
@@ -4219,15 +4427,28 @@ impl App {
         self.window.set_min_copies(min_copies as i32);
 
         match repo.status() {
-            Ok(statuses) => {
+            Ok(mut statuses) => {
+                let duplicated = statuses.iter().filter(|s| !s.other_names.is_empty());
+                self.window.set_duplicate_count(duplicated.count() as i32);
+                // Duplicates only: each blob's names together.
+                if self.window.get_duplicates_only() {
+                    statuses.retain(|s| !s.other_names.is_empty());
+                    statuses.sort_by(|a, b| (&a.hash, &a.path).cmp(&(&b.hash, &b.path)));
+                }
                 let mut selection = self.selection.borrow_mut();
                 let listed: HashSet<&str> = statuses.iter().map(|s| s.path.as_str()).collect();
                 selection.paths.retain(|p| listed.contains(p.as_str()));
                 let thumbs = self.thumbs.borrow();
+                let mut group = (None, false);
                 let rows: Vec<FileRow> = statuses
                     .iter()
                     .map(|s| {
                         let mut row = file_row(s, selection.paths.contains(&s.path), min_copies);
+                        // Every other blob's names shaded, telling them apart.
+                        if group.0 != Some(&s.hash) {
+                            group = (Some(&s.hash), !group.1);
+                        }
+                        row.shaded = self.window.get_duplicates_only() && !group.1;
                         if let Some(thumb) = thumbs.get(&s.hash) {
                             row.thumb = thumb.clone();
                             row.has_thumb = true;
@@ -4452,6 +4673,7 @@ fn file_row(s: &repo::FileStatus, selected: bool, min_copies: u32) -> FileRow {
         at_risk: s.copies() < min_copies as usize,
         thumb: slint::Image::default(),
         has_thumb: false,
+        shaded: false,
     }
 }
 

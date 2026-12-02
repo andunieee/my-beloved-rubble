@@ -41,15 +41,35 @@ Pick a remote, then:
 
 - **Tags**, **Date** and **Fields** open an editor for the selected files' [tags, date and
   fields](#tags-dates-and-fields).
+- **Rename or move** (with one file selected) gives it a new name. Write a path, such as `photos/2019/beach.jpg`, to
+  move it into a folder, which is made if it doesn't exist. Its old name is kept as one it "was".
+- **Shrink** makes the selected images and videos smaller, as a new version of each file: images are scaled down to
+  2560 pixels on their longest side (JPEGs are also compressed again, at quality 85), videos to 1920 pixels, encoded
+  again as H.264 (VP9 for WebM). Every name of the file gets the new version, along with its tags, date and fields;
+  the original stays as its [previous version](#keeping-files-safe), until it is cleaned up. A file that would not get
+  smaller is left as it is. Images are shrunk on every device; videos only on a computer with
+  [ffmpeg](https://ffmpeg.org) installed. Only JPEG, PNG and WebP images, and MP4, MOV, MKV, WebM, AVI and 3GP videos,
+  can be shrunk.
 - **Free up space** removes this computer's copy of the selected files, to make room. It only does so for files that
   enough remotes (the [minimum](../remotes/#how-many-copies)) are confirmed to hold right now: each remote is asked
   directly, not just the records. The files stay listed and can be downloaded again.
 - **Verify** reads this computer's copies again and checks they still match what was stored. A damaged copy is set
   aside in `.mbr/corrupt/`, so it can be downloaded again from a remote.
+- **Remove this name** (or **these names**) removes the selected files from the folder, as deleting them would, but
+  not their content: a file that goes by other names too stays under those (see [Duplicates](#duplicates)). Content
+  left with no name at all stays as an old version, until it is cleaned up. Devices syncing the folder remove the
+  names too. It asks first.
 - **Erase and forget** removes the selected files from the folder for good: this computer's copy, every name they go
   by, their past names, their tags, dates and fields. Devices syncing the folder erase them too. It is refused while
   any remote holds them: delete them there first, so nothing is left on a remote that the folder no longer knows
   about. It asks before erasing, and can't be undone.
+
+## Duplicates
+
+The same content can go by several names: a photo copied into two folders is stored once, and each copy is a name of
+it. A file's details list its other names under "also as". When some file has another name, **Duplicates** at the
+top of the list shows only those files, each content's names together, every other one shaded. Select the names you
+don't want and **Remove these names**: the content stays under the names left.
 
 ## Tags, dates and fields
 

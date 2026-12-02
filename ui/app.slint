@@ -22,6 +22,8 @@ export struct FileRow {
     // A preview, for images.
     thumb: image,
     has-thumb: bool,
+    // Listing duplicates: every other blob's names are shaded.
+    shaded: bool,
 }
 
 // A structured field of the selected blobs: its value, or "(varies)".
@@ -897,6 +899,18 @@ export component AppWindow inherits Window {
     in-out property <bool> confirm-erase: false;
     in-out property <string> confirm-erase-text: "";
     in-out property <bool> confirm-erase-allowed: false;
+    in-out property <bool> confirm-remove-names: false;
+    in-out property <string> confirm-remove-names-text: "";
+    // Distinct selected blobs here that can be shrunk.
+    in-out property <int> selection-shrinkable: 0;
+    // The one file selected is being renamed, to `rename-entry`.
+    in-out property <bool> renaming: false;
+    in-out property <string> rename-entry: "";
+    changed detail-index => { root.renaming = false; }
+    // The Blobs tab lists only the files whose blob has other names too;
+    // `duplicate-count` of them are.
+    in-out property <bool> duplicates-only: false;
+    in-out property <int> duplicate-count: 0;
 
     // Name for the guided remote setup.
     in-out property <string> new-remote-name: "";
@@ -971,6 +985,14 @@ export component AppWindow inherits Window {
     callback remove-field(name: string);
     callback ask-erase();
     callback erase-selected();
+    // removing the selected names (not their blobs), renaming one
+    callback ask-remove-names();
+    callback remove-names();
+    callback rename-file(index: int, to: string);
+    // images (and, with ffmpeg, videos) made smaller, as new versions
+    callback shrink-selected();
+    // list every file, or only the duplicates
+    callback show-duplicates(only: bool);
     // remote management
     callback scan-remote(name: string);
     callback scan-all-remotes();
@@ -1361,7 +1383,33 @@ export component AppWindow inherits Window {
                     }
 
                     // ── Blobs tab: the file list ──
-                    if root.folder != "" && root.active-tab == 0 && root.files.length == 0: Rectangle {
+                    if root.folder != "" && root.active-tab == 0 && (root.duplicate-count > 0 || root.duplicates-only): HorizontalLayout {
+                        spacing: 4px;
+                        height: 32px;
+                        TabButton {
+                            text: "All files";
+                            active: !root.duplicates-only;
+                            clicked => { root.show-duplicates(false); }
+                        }
+                        TabButton {
+                            text: "Duplicates (" + root.duplicate-count + ")";
+                            active: root.duplicates-only;
+                            clicked => { root.show-duplicates(true); }
+                        }
+                        Help { page: "files/#duplicates"; }
+                        Rectangle { horizontal-stretch: 1; }
+                    }
+                    if root.folder != "" && root.active-tab == 0 && root.files.length == 0 && root.duplicates-only: Rectangle {
+                        vertical-stretch: 1;
+                        Text {
+                            text: "No duplicates: every file's content has a single name.";
+                            font-size: 14px;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                            color: Palette.foreground.transparentize(40%);
+                        }
+                    }
+                    if root.folder != "" && root.active-tab == 0 && root.files.length == 0 && !root.duplicates-only: Rectangle {
                         vertical-stretch: 1;
                         HorizontalLayout {
                             alignment: center;
@@ -1396,7 +1444,8 @@ export component AppWindow inherits Window {
                                 height: root.row-height;
                                 background: file.selected
                                     ? Palette.accent-background
-                                    : row-touch.has-hover ? Palette.background.darker(0.04) : transparent;
+                                    : row-touch.has-hover ? Palette.background.darker(0.04)
+                                    : file.shaded ? Palette.background.darker(0.025) : transparent;
                                 border-radius: 6px;
 
                                 row-touch := TouchArea {
@@ -1969,12 +2018,46 @@ export component AppWindow inherits Window {
                                     wrap: word-wrap;
                                 }
                             }
-                            Text {
+                            if !root.renaming: Text {
                                 text: root.files[root.detail-index].path;
                                 font-size: 15px;
                                 font-weight: 700;
                                 wrap: word-wrap;
                                 width: Side.text-width;
+                            }
+                            // a new name; folders in it move the file there
+                            if root.renaming: VerticalLayout {
+                                spacing: 6px;
+                                InputLine {
+                                    text <=> root.rename-entry;
+                                    accepted => { root.rename-file(root.detail-index, self.text); }
+                                }
+                                Hint { text: "A path in the folder, such as photos/2019/beach.jpg: folders are made as needed."; }
+                                HorizontalLayout {
+                                    alignment: start;
+                                    spacing: 6px;
+                                    Button {
+                                        text: "Rename";
+                                        primary: true;
+                                        enabled: root.rename-entry != "" && root.rename-entry != root.files[root.detail-index].path;
+                                        clicked => { root.rename-file(root.detail-index, root.rename-entry); }
+                                    }
+                                    Button {
+                                        text: "Cancel";
+                                        clicked => { root.renaming = false; }
+                                    }
+                                }
+                            }
+                            if !root.renaming: HorizontalLayout {
+                                alignment: start;
+                                spacing: 6px;
+                                Button {
+                                    text: "Rename or move";
+                                    clicked => {
+                                        root.rename-entry = root.files[root.detail-index].path;
+                                        root.renaming = true;
+                                    }
+                                }
                             }
                             if root.files[root.detail-index].present: HorizontalLayout {
                                 alignment: start;
@@ -2289,14 +2372,30 @@ width: Side.text-width;
                                     enabled: root.selection-local > 0;
                                     clicked => { root.verify-selected(); }
                                 }
+                                Button {
+                                    text: root.selection-shrinkable > 0
+                                        ? "Shrink (" + root.selection-shrinkable + ")" : "Shrink";
+                                    enabled: root.selection-shrinkable > 0;
+                                    clicked => { root.shrink-selected(); }
+                                }
                             }
                             HorizontalLayout {
-                                alignment: start;
+                                spacing: 6px;
+                                Button {
+                                    text: root.selected-count == 1 ? "Remove this name" : "Remove these names";
+                                    clicked => { root.ask-remove-names(); }
+                                }
                                 Button {
                                     text: "Erase and forget";
                                     danger: true;
                                     clicked => { root.ask-erase(); }
                                 }
+                            }
+                            if root.confirm-remove-names: ConfirmBox {
+                                text: root.confirm-remove-names-text;
+                                action: "Remove";
+                                confirmed => { root.remove-names(); }
+                                cancelled => { root.confirm-remove-names = false; }
                             }
                             if root.confirm-erase: ConfirmBox {
                                 text: root.confirm-erase-text;

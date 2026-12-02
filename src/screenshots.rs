@@ -335,7 +335,7 @@ fn new_app() -> App {
         pending_folder: RefCell::new(None),
         scan_again: Cell::new(false),
         status_timer: slint::Timer::default(),
-        shown_blobs: RefCell::default(),
+        shown_selection: RefCell::default(),
     };
 
     let titles: Vec<SharedString> = backends::offered()

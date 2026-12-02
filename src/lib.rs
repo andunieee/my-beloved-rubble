@@ -31,6 +31,7 @@ pub mod peers;
 pub mod rclone;
 pub mod remotes;
 pub mod repo;
+pub mod shrink;
 pub mod state;
 pub mod thumbs;
 pub mod util;
